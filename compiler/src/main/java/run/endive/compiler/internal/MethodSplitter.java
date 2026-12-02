@@ -100,6 +100,12 @@ final class MethodSplitter {
     private static final int MAX_SPILL = 8;
     private static final int CHUNK_BASE_COST = 64;
     private static final int LOCAL_SYNC_COST = 10;
+    // estimated driver bytecode: the loop, a parameter copied into the frame, a switch case
+    private static final int DRIVER_BASE_COST = 64;
+    private static final int DRIVER_PARAM_COST = 24;
+    private static final int DRIVER_CASE_COST = 24;
+    // a sub-driver's frame, memory and instance are its first three slots
+    private static final int SUB_DRIVER_CASE_COST = 16;
     private static final int PC_DONE = -1;
 
     private final Context ctx;
@@ -702,6 +708,10 @@ final class MethodSplitter {
         return "chunk" + chunk + "_" + funcName;
     }
 
+    private String driverName(int group) {
+        return "driver" + group + "_" + funcName;
+    }
+
     private void emitTrampoline(
             Plan plan, ClassVisitor classWriter, Context entryCtx, InstructionAdapter asm) {
         int chunks = plan.starts.length;
@@ -720,43 +730,32 @@ final class MethodSplitter {
             emitLocalToFrame(asm, frame, i, entryCtx.localSlotIndex(i));
         }
 
-        Label loop = new Label();
-        Label invalidPc = new Label();
-        Label[] cases = new Label[chunks];
-        for (int k = 0; k < chunks; k++) {
-            cases[k] = new Label();
-        }
-        asm.mark(loop);
-        emitInvokeStatic(asm, CHECK_INTERRUPTION);
-        asm.load(frame, LONG_ARRAY_TYPE);
-        asm.iconst(pcIndex);
-        asm.aload(LONG_TYPE);
-        asm.visitInsn(Opcodes.L2I);
-        asm.tableswitch(0, chunks - 1, invalidPc, cases);
-        for (int k = 0; k < chunks; k++) {
-            asm.mark(cases[k]);
-            asm.load(frame, LONG_ARRAY_TYPE);
-            asm.load(entryCtx.memorySlot(), OBJECT_TYPE);
-            asm.load(entryCtx.instanceSlot(), OBJECT_TYPE);
-            asm.invokestatic(chunkClass, chunkName(k), chunkType.toMethodDescriptorString(), false);
-            asm.load(frame, LONG_ARRAY_TYPE);
-            asm.iconst(pcIndex);
-            asm.aload(LONG_TYPE);
-            asm.visitInsn(Opcodes.L2I);
-            asm.iconst(PC_DONE);
-            Label next = new Label();
-            asm.ificmpne(next);
-            asm.areturn(returnType);
-            asm.mark(next);
-            if (returnType.getSize() == 2) {
-                asm.pop2();
-            } else if (returnType.getSize() == 1) {
-                asm.pop();
+        String descriptor = chunkType.toMethodDescriptorString();
+        int groupSize = driverGroupSize(chunks);
+        if (groupSize == chunks) {
+            emitDriver(
+                    entryCtx,
+                    descriptor,
+                    frame,
+                    entryCtx.memorySlot(),
+                    entryCtx.instanceSlot(),
+                    0,
+                    chunks,
+                    asm);
+        } else {
+            emitGroupDriver(entryCtx, descriptor, frame, chunks, groupSize, asm);
+            for (int first = 0; first < chunks; first += groupSize) {
+                int start = first;
+                int end = Math.min(first + groupSize, chunks);
+                emitFunction(
+                        classWriter,
+                        driverName(start / groupSize),
+                        chunkType,
+                        true,
+                        driverAsm ->
+                                emitDriver(entryCtx, descriptor, 0, 1, 2, start, end, driverAsm));
             }
-            asm.goTo(loop);
         }
-        asm.mark(invalidPc);
-        emitDefaultReturn(entryCtx, asm);
 
         for (int k = 0; k < chunks; k++) {
             int chunk = k;
@@ -766,6 +765,139 @@ final class MethodSplitter {
                     chunkType,
                     true,
                     chunkAsm -> emitTrampolineChunk(plan, chunk, chunkAsm));
+        }
+    }
+
+    // Chunks per driver: all of them if the function's method can hold the driver, else an even
+    // share, each run by a sub-driver.
+    private int driverGroupSize(int chunks) {
+        int budget = MAX_CHUNK_SIZE - DRIVER_BASE_COST;
+        if (type.params().size() * DRIVER_PARAM_COST + chunks * DRIVER_CASE_COST <= budget) {
+            return chunks;
+        }
+        int perDriver = Math.max(2, budget / SUB_DRIVER_CASE_COST);
+        int groups = (chunks + perDriver - 1) / perDriver;
+        return (chunks + groups - 1) / groups;
+    }
+
+    // Runs chunks [first, end) until the PC is DONE, returning the result, or leaves the range,
+    // returning a default value.
+    private void emitDriver(
+            Context entryCtx,
+            String descriptor,
+            int frame,
+            int memory,
+            int instance,
+            int first,
+            int end,
+            InstructionAdapter asm) {
+        Label loop = new Label();
+        Label outside = new Label();
+        Label afterChunk = new Label();
+        Label[] cases = new Label[end - first];
+        for (int i = 0; i < cases.length; i++) {
+            cases[i] = new Label();
+        }
+        asm.mark(loop);
+        emitInvokeStatic(asm, CHECK_INTERRUPTION);
+        emitLoadPc(frame, asm);
+        asm.tableswitch(first, end - 1, outside, cases);
+        for (int k = first; k < end; k++) {
+            asm.mark(cases[k - first]);
+            emitDriverCall(chunkName(k), descriptor, frame, memory, instance, asm);
+            if (k + 1 < end) {
+                asm.goTo(afterChunk);
+            }
+        }
+        asm.mark(afterChunk);
+        emitReturnIfDone(frame, asm);
+        asm.goTo(loop);
+        asm.mark(outside);
+        emitDefaultReturn(entryCtx, asm);
+    }
+
+    // Calls the sub-driver of the PC's group until the PC is DONE.
+    private void emitGroupDriver(
+            Context entryCtx,
+            String descriptor,
+            int frame,
+            int chunks,
+            int groupSize,
+            InstructionAdapter asm) {
+        int groups = (chunks + groupSize - 1) / groupSize;
+        Label loop = new Label();
+        Label invalidPc = new Label();
+        Label popInvalidPc = new Label();
+        Label afterGroup = new Label();
+        Label[] cases = new Label[groups];
+        for (int g = 0; g < groups; g++) {
+            cases[g] = new Label();
+        }
+        asm.mark(loop);
+        emitLoadPc(frame, asm);
+        // no sub-driver runs a PC outside the chunks, so it would loop forever
+        asm.dup();
+        asm.iflt(popInvalidPc);
+        asm.dup();
+        asm.iconst(chunks);
+        asm.ificmpge(popInvalidPc);
+        asm.iconst(groupSize);
+        asm.div(INT_TYPE);
+        asm.tableswitch(0, groups - 1, invalidPc, cases);
+        for (int g = 0; g < groups; g++) {
+            asm.mark(cases[g]);
+            emitDriverCall(
+                    driverName(g),
+                    descriptor,
+                    frame,
+                    entryCtx.memorySlot(),
+                    entryCtx.instanceSlot(),
+                    asm);
+            if (g + 1 < groups) {
+                asm.goTo(afterGroup);
+            }
+        }
+        asm.mark(afterGroup);
+        emitReturnIfDone(frame, asm);
+        asm.goTo(loop);
+        asm.mark(popInvalidPc);
+        asm.pop();
+        asm.mark(invalidPc);
+        emitDefaultReturn(entryCtx, asm);
+    }
+
+    private void emitDriverCall(
+            String method,
+            String descriptor,
+            int frame,
+            int memory,
+            int instance,
+            InstructionAdapter asm) {
+        asm.load(frame, LONG_ARRAY_TYPE);
+        asm.load(memory, OBJECT_TYPE);
+        asm.load(instance, OBJECT_TYPE);
+        asm.invokestatic(chunkClass, method, descriptor, false);
+    }
+
+    private void emitLoadPc(int frame, InstructionAdapter asm) {
+        asm.load(frame, LONG_ARRAY_TYPE);
+        asm.iconst(pcIndex);
+        asm.aload(LONG_TYPE);
+        asm.visitInsn(Opcodes.L2I);
+    }
+
+    // Returns the result on the stack if the PC is DONE, else drops it.
+    private void emitReturnIfDone(int frame, InstructionAdapter asm) {
+        Label next = new Label();
+        emitLoadPc(frame, asm);
+        asm.iconst(PC_DONE);
+        asm.ificmpne(next);
+        asm.areturn(returnType);
+        asm.mark(next);
+        if (returnType.getSize() == 2) {
+            asm.pop2();
+        } else if (returnType.getSize() == 1) {
+            asm.pop();
         }
     }
 

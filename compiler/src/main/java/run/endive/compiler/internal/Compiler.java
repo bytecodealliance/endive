@@ -247,7 +247,8 @@ public final class Compiler {
             var body = module.codeSection().getFunctionBody(i);
             var analysis = analyzer.analyze(funcId);
             var ctx = newContext(funcId, type, body, analysis, "measure", false);
-            var plan = MethodSplitter.plan(ctx, analysis.instructions());
+            var frameCtx = newContext(funcId, type, body, analysis, "measure", true);
+            var plan = MethodSplitter.plan(ctx, frameCtx, analysis.instructions());
             if (plan == null) {
                 continue;
             }

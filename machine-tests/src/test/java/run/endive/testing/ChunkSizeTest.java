@@ -34,14 +34,12 @@ public class ChunkSizeTest {
     }
 
     @Test
-    public void dotnetDriversFitHugeMethodLimit() {
+    public void dotnetChunksAndDriversFitHugeMethodLimit() {
         // a function of about 660 chunks, more than one driver can hold
-        var drivers = splitMethodSizes("compiled/basic.dotnet.wasm");
-        // some chunks here go over: see "Chunk sizes are estimates" in METHOD_SPLITTING.md
-        drivers.keySet().removeIf(name -> name.startsWith("chunk"));
+        var sizes = splitMethodSizes("compiled/basic.dotnet.wasm");
 
-        assertEquals(List.of(), oversized(drivers));
-        assertTrue(drivers.keySet().stream().anyMatch(name -> name.startsWith("driver")));
+        assertEquals(List.of(), oversized(sizes));
+        assertTrue(sizes.keySet().stream().anyMatch(name -> name.startsWith("driver")));
     }
 
     // The methods of the split functions: chunks, sub-drivers and the functions' own methods.

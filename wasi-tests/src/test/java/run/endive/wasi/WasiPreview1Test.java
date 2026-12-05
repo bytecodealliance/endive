@@ -24,6 +24,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.FileSystem;
+import java.nio.file.FileSystemException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -698,6 +699,116 @@ public class WasiPreview1Test {
                                 }
                             });
         }
+    }
+
+    @Test
+    public void fdWriteOnFullFileSystemReturnsEnospc() throws IOException {
+        try (var fs = newFullZeroFs()) {
+            Path root = fs.getPath("test");
+            createDirectory(root);
+            try (var wasi = wasiWithDirectory(root.toString(), root)) {
+                var memory = new ByteBufferMemory(new MemoryLimits(2));
+                int fd = openFullDiskFile(wasi, memory);
+                int result = WasiErrno.ESUCCESS.value();
+                for (int i = 0; i < 16 && result == WasiErrno.ESUCCESS.value(); i++) {
+                    result = wasi.fdWrite(memory, fd, 16, 1, 24);
+                }
+                assertEquals(WasiErrno.ENOSPC.value(), result);
+            }
+        }
+    }
+
+    @Test
+    public void fdPwriteOnFullFileSystemReturnsEnospc() throws IOException {
+        try (var fs = newFullZeroFs()) {
+            Path root = fs.getPath("test");
+            createDirectory(root);
+            try (var wasi = wasiWithDirectory(root.toString(), root)) {
+                var memory = new ByteBufferMemory(new MemoryLimits(2));
+                int fd = openFullDiskFile(wasi, memory);
+                int result = WasiErrno.ESUCCESS.value();
+                for (int i = 0; i < 16 && result == WasiErrno.ESUCCESS.value(); i++) {
+                    result = wasi.fdPwrite(memory, fd, 16, 1, i * 65536L, 24);
+                }
+                assertEquals(WasiErrno.ENOSPC.value(), result);
+            }
+        }
+    }
+
+    @Test
+    public void fdAllocateOnFullFileSystemReturnsEnospc() throws IOException {
+        try (var fs = newFullZeroFs()) {
+            Path root = fs.getPath("test");
+            createDirectory(root);
+            try (var wasi = wasiWithDirectory(root.toString(), root)) {
+                var memory = new ByteBufferMemory(new MemoryLimits(2));
+                int fd = openFullDiskFile(wasi, memory);
+                assertEquals(WasiErrno.ENOSPC.value(), wasi.fdAllocate(fd, 0, 128 * 1024));
+            }
+        }
+    }
+
+    @Test
+    public void fdFilestatSetSizeOnFullFileSystemReturnsEnospc() throws IOException {
+        try (var fs = newFullZeroFs()) {
+            Path root = fs.getPath("test");
+            createDirectory(root);
+            try (var wasi = wasiWithDirectory(root.toString(), root)) {
+                var memory = new ByteBufferMemory(new MemoryLimits(2));
+                int fd = openFullDiskFile(wasi, memory);
+                assertEquals(WasiErrno.ENOSPC.value(), wasi.fdFilestatSetSize(fd, 128 * 1024));
+            }
+        }
+    }
+
+    @Test
+    public void writeErrnoMapsFullDiskAndQuotaErrors() {
+        assertEquals(
+                WasiErrno.ENOSPC,
+                WasiPreview1.writeErrno(new IOException("No space left on device")));
+        assertEquals(
+                WasiErrno.ENOSPC,
+                WasiPreview1.writeErrno(
+                        new FileSystemException("/data/out.bin", null, "No space left on device")));
+        assertEquals(
+                WasiErrno.ENOSPC, WasiPreview1.writeErrno(new IOException("out of disk space")));
+        assertEquals(
+                WasiErrno.EDQUOT, WasiPreview1.writeErrno(new IOException("Disk quota exceeded")));
+        assertEquals(
+                WasiErrno.EDQUOT,
+                WasiPreview1.writeErrno(
+                        new FileSystemException("/data", null, "Disc quota exceeded")));
+        assertEquals(WasiErrno.EDQUOT, WasiPreview1.writeErrno(new IOException("Quota exceeded")));
+        assertEquals(WasiErrno.EIO, WasiPreview1.writeErrno(new IOException("Input/output error")));
+        assertEquals(WasiErrno.EIO, WasiPreview1.writeErrno(new IOException()));
+        // the guest names the path, so only the reason counts
+        assertEquals(
+                WasiErrno.EIO,
+                WasiPreview1.writeErrno(
+                        new FileSystemException(
+                                "no space left on device", null, "Permission denied")));
+        assertEquals(
+                WasiErrno.EIO,
+                WasiPreview1.writeErrno(new FileSystemException("out of disk space")));
+    }
+
+    // Opens out.bin for writing and points one iovec at the 64 KiB second page.
+    private static int openFullDiskFile(WasiPreview1 wasi, ByteBufferMemory memory) {
+        int fd =
+                openFile(
+                        wasi,
+                        memory,
+                        "out.bin",
+                        WasiOpenFlags.CREAT | WasiOpenFlags.TRUNC,
+                        WasiRights.FD_WRITE,
+                        0);
+        memory.writeI32(16, 65536);
+        memory.writeI32(20, 65536);
+        return fd;
+    }
+
+    private static FileSystem newFullZeroFs() {
+        return ZeroFs.newFileSystem(Configuration.unix().toBuilder().setMaxSize(64 * 1024).build());
     }
 
     private static FileSystem newZeroFs() {

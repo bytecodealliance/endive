@@ -25,6 +25,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -330,7 +331,7 @@ public final class WasiPreview1 implements Closeable {
                 }
             }
         } catch (IOException e) {
-            return wasiResult(WasiErrno.EIO);
+            return wasiResult(writeErrno(e));
         }
         return wasiResult(WasiErrno.ESUCCESS);
     }
@@ -514,7 +515,7 @@ public final class WasiPreview1 implements Closeable {
                 channel.position(position);
             }
         } catch (IOException e) {
-            return wasiResult(WasiErrno.EIO);
+            return wasiResult(writeErrno(e));
         }
         return wasiResult(WasiErrno.ESUCCESS);
     }
@@ -696,7 +697,7 @@ public final class WasiPreview1 implements Closeable {
             } catch (NonWritableChannelException e) {
                 return wasiResult(WasiErrno.ENOTCAPABLE);
             } catch (IOException e) {
-                return wasiResult(WasiErrno.EIO);
+                return wasiResult(writeErrno(e));
             }
         }
 
@@ -973,7 +974,7 @@ public final class WasiPreview1 implements Closeable {
             } catch (NonWritableChannelException e) {
                 return wasiResult(WasiErrno.ENOTCAPABLE);
             } catch (IOException e) {
-                return wasiResult(WasiErrno.EIO);
+                return wasiResult(writeErrno(e));
             }
         }
 
@@ -1010,7 +1011,7 @@ public final class WasiPreview1 implements Closeable {
         } catch (NoSuchFileException e) {
             return wasiResult(WasiErrno.ENOENT);
         } catch (IOException e) {
-            return wasiResult(WasiErrno.EIO);
+            return wasiResult(writeErrno(e));
         }
         return wasiResult(WasiErrno.ESUCCESS);
     }
@@ -1305,7 +1306,7 @@ public final class WasiPreview1 implements Closeable {
         } catch (NoSuchFileException e) {
             return wasiResult(WasiErrno.ENOENT);
         } catch (IOException e) {
-            return wasiResult(WasiErrno.EIO);
+            return wasiResult(writeErrno(e));
         }
 
         memory.writeI32(fdPtr, fd);
@@ -1842,6 +1843,31 @@ public final class WasiPreview1 implements Closeable {
         return null;
     }
 
+    /**
+     * Picks the errno for an I/O error on a call that writes data, creates a file or directory,
+     * or syncs. The JDK has no exception type for a full disk or an exceeded quota, so this
+     * matches the error text: the OS text on the default file system, and "out of disk space"
+     * from in-memory file systems. A {@link FileSystemException} is matched on its reason only,
+     * because its message also holds the paths the guest named. Any other error is EIO.
+     */
+    static WasiErrno writeErrno(IOException e) {
+        String text =
+                (e instanceof FileSystemException)
+                        ? ((FileSystemException) e).getReason()
+                        : e.getMessage();
+        if (text == null) {
+            return WasiErrno.EIO;
+        }
+        text = text.toLowerCase(Locale.ROOT);
+        if (text.contains("no space left on device") || text.contains("out of disk space")) {
+            return WasiErrno.ENOSPC;
+        }
+        if (text.contains("quota exceeded")) {
+            return WasiErrno.EDQUOT;
+        }
+        return WasiErrno.EIO;
+    }
+
     private WasiErrno fileSync(int fd, boolean metadata) {
         var descriptor = descriptors.get(fd);
         if (descriptor == null) {
@@ -1862,7 +1888,7 @@ public final class WasiPreview1 implements Closeable {
         try {
             channel.force(metadata);
         } catch (IOException e) {
-            return WasiErrno.EIO;
+            return writeErrno(e);
         }
         return WasiErrno.ESUCCESS;
     }

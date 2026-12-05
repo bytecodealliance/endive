@@ -193,6 +193,8 @@ try (FileSystem fs = Jimfs.newFileSystem(Configuration.unix().toBuilder().setAtt
 }
 ```
 
+On Jimfs, ZeroFs, and the default file system on Linux and macOS, writes that fill the file system fail with `ENOSPC`. On the default file system, writes over a disk quota fail with `EDQUOT`. To cap the space a guest can use, set a maximum size on the virtual file system, such as `setMaxSize` on the Jimfs `Configuration`.
+
 ## Supported functions
 
 If your module calls a WASI function that we don't support, or uses a feature that we don't support, we will throw a `WasmRuntimeException`.

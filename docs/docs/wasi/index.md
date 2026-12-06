@@ -193,6 +193,22 @@ try (FileSystem fs = Jimfs.newFileSystem(Configuration.unix().toBuilder().setAtt
 }
 ```
 
+Use `withReadOnlyDirectory` to map a directory the guest can read and list but not change. Every call that would change something under it (create, write, rename, etc.) fails with `EPERM`. Keep read-only and writable mappings on separate host trees, because a read-only mapping only guards paths reached through it.
+
+<!--
+```java
+new File("data").mkdirs();
+new File("lib").mkdirs();
+```
+-->
+
+```java
+var wasi = WasiOptions.builder().
+    withDirectory("/data", Path.of("data")).
+    withReadOnlyDirectory("/lib", Path.of("lib")).
+    build();
+```
+
 ## Supported functions
 
 If your module calls a WASI function that we don't support, or uses a feature that we don't support, we will throw a `WasmRuntimeException`.

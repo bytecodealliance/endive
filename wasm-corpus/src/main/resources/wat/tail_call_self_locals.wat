@@ -1,0 +1,73 @@
+(module
+  ;; Self tail calls from functions that declare locals.
+  ;; Each entry must see its declared locals at their initial values.
+
+  (type $down (func (param i32) (result i32)))
+
+  (func $down_i32 (export "down_i32") (param $n i32) (result i32)
+    (local $seen i32)
+    (if (local.get $seen) (then (return (i32.const -1))))
+    (local.set $seen (i32.const 1))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call $down_i32 (i32.sub (local.get $n) (i32.const 1))))
+
+  (func $down_i64 (export "down_i64") (param $n i32) (result i32)
+    (local $seen i64)
+    (if (i64.ne (local.get $seen) (i64.const 0)) (then (return (i32.const -1))))
+    (local.set $seen (i64.const 0x100000000))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call $down_i64 (i32.sub (local.get $n) (i32.const 1))))
+
+  (func $sum (export "sum") (param $n i32) (param $acc i64) (result i64)
+    (local $v v128)
+    (local $after i32)
+    (if (i32.or (v128.any_true (local.get $v)) (local.get $after))
+      (then (return (i64.const -1))))
+    (local.set $v (v128.const i64x2 1 1))
+    (local.set $after (i32.const 1))
+    (if (i32.eqz (local.get $n)) (then (return (local.get $acc))))
+    (return_call $sum
+      (i32.sub (local.get $n) (i32.const 1))
+      (i64.add (local.get $acc) (i64.extend_i32_u (local.get $n)))))
+
+  (func $down_externref (export "down_externref") (param $n i32) (result i32)
+    (local $seen externref)
+    (if (i32.eqz (ref.is_null (local.get $seen))) (then (return (i32.const -1))))
+    (local.set $seen (extern.convert_any (ref.i31 (i32.const 7))))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call $down_externref (i32.sub (local.get $n) (i32.const 1))))
+
+  (elem declare func $down_funcref)
+  (func $down_funcref (export "down_funcref") (param $n i32) (result i32)
+    (local $seen funcref)
+    (if (i32.eqz (ref.is_null (local.get $seen))) (then (return (i32.const -1))))
+    (local.set $seen (ref.func $down_funcref))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call $down_funcref (i32.sub (local.get $n) (i32.const 1))))
+
+  (global $entries (mut i32) (i32.const 0))
+  (func $no_params (export "no_params") (result i32)
+    (local $seen i32)
+    (if (local.get $seen) (then (return (i32.const -1))))
+    (local.set $seen (i32.const 1))
+    (global.set $entries (i32.add (global.get $entries) (i32.const 1)))
+    (if (i32.ge_s (global.get $entries) (i32.const 3)) (then (return (global.get $entries))))
+    (return_call $no_params))
+
+  (table 1 funcref)
+  (elem (i32.const 0) $down_indirect)
+  (func $down_indirect (export "down_indirect") (type $down) (param $n i32) (result i32)
+    (local $seen i32)
+    (if (local.get $seen) (then (return (i32.const -1))))
+    (local.set $seen (i32.const 1))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call_indirect (type $down) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0)))
+
+  (elem declare func $down_ref)
+  (func $down_ref (export "down_ref") (type $down) (param $n i32) (result i32)
+    (local $seen i32)
+    (if (local.get $seen) (then (return (i32.const -1))))
+    (local.set $seen (i32.const 1))
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (return_call_ref $down (i32.sub (local.get $n) (i32.const 1)) (ref.func $down_ref)))
+)

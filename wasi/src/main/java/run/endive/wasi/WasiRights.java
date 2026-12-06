@@ -73,6 +73,29 @@ final class WasiRights {
                     | PATH_REMOVE_DIRECTORY
                     | PATH_UNLINK_FILE;
 
+    /**
+     * The directory rights that let a guest create, change, rename or delete something. Linking
+     * counts on both sides: a hard link from a read-only tree into a writable one would give the
+     * guest a writable name for a read-only file.
+     */
+    public static final int DIRECTORY_WRITE_RIGHTS =
+            PATH_CREATE_DIRECTORY
+                    | PATH_CREATE_FILE
+                    | PATH_LINK_SOURCE
+                    | PATH_LINK_TARGET
+                    | PATH_RENAME_SOURCE
+                    | PATH_RENAME_TARGET
+                    | PATH_FILESTAT_SET_SIZE
+                    | PATH_FILESTAT_SET_TIMES
+                    | FD_FILESTAT_SET_TIMES
+                    | PATH_SYMLINK
+                    | PATH_REMOVE_DIRECTORY
+                    | PATH_UNLINK_FILE;
+
+    /** The file rights that let a guest change a file's contents, size or times. */
+    public static final int FILE_WRITE_RIGHTS =
+            FD_WRITE | FD_ALLOCATE | FD_FILESTAT_SET_SIZE | FD_FILESTAT_SET_TIMES;
+
     private static int bit(int n) {
         return 1 << n;
     }

@@ -31,6 +31,8 @@ public class StackFrame {
     private final Object[] localRefs;
     private final ValType[] localTypes;
     private final int[] localIdx;
+    private final int paramCount;
+    private final int paramSlots;
     private final Instance instance;
 
     private final List<CtrlFrame> ctrlStack = new ArrayList<>();
@@ -57,7 +59,9 @@ public class StackFrame {
         this.code = code;
         this.instance = instance;
         this.funcId = funcId;
-        this.locals = Arrays.copyOf(args, sizeOf(argsTypes) + sizeOf(localTypes));
+        this.paramCount = argsTypes.size();
+        this.paramSlots = sizeOf(argsTypes);
+        this.locals = Arrays.copyOf(args, paramSlots + sizeOf(localTypes));
         this.localRefs = new Object[this.locals.length];
         if (refArgs != null) {
             System.arraycopy(refArgs, 0, this.localRefs, 0, refArgs.length);
@@ -72,26 +76,8 @@ public class StackFrame {
         }
         this.localIdx = new int[localsSize];
 
-        // initialize codesegment locals.
-        int j = 0;
-        for (ValType type : localTypes) {
-            var idx = j + sizeOf(argsTypes);
-            if (!type.isV128()) {
-                if (type.isReference()) {
-                    locals[idx] = Value.REF_NULL_VALUE;
-                } else {
-                    locals[idx] = Value.zero(type);
-                }
-                j += 1;
-            } else {
-                locals[idx] = Value.zero(ValType.I64);
-                locals[idx + 1] = Value.zero(ValType.I64);
-                j += 2;
-            }
-        }
-
         // initialize local indexes
-        j = 0;
+        int j = 0;
         for (int i = 0; i < this.localTypes.length; i++) {
             this.localIdx[i] = j;
             if (!localType(i).isV128()) {
@@ -100,20 +86,35 @@ public class StackFrame {
                 j += 2;
             }
         }
+
+        initDeclaredLocals();
+    }
+
+    // Declared locals come after the params and start at zero, or null for references.
+    private void initDeclaredLocals() {
+        for (int i = paramCount; i < localTypes.length; i++) {
+            var type = localTypes[i];
+            var idx = localIdx[i];
+            if (type.isV128()) {
+                locals[idx] = Value.zero(ValType.I64);
+                locals[idx + 1] = Value.zero(ValType.I64);
+            } else if (type.isReference()) {
+                locals[idx] = Value.REF_NULL_VALUE;
+            } else {
+                locals[idx] = Value.zero(type);
+            }
+        }
     }
 
     void reset(long[] args) {
-        for (int i = 0; i < locals.length; i++) {
-            setLocal(i, args[i]);
-        }
-        Arrays.fill(localRefs, null);
-        pc = 0;
+        reset(args, null);
     }
 
+    // Restarts the frame for a call to the same function: args holds only the params,
+    // so the declared locals go back to their initial values.
     void reset(long[] args, Object[] refArgs) {
-        for (int i = 0; i < locals.length; i++) {
-            setLocal(i, args[i]);
-        }
+        System.arraycopy(args, 0, locals, 0, paramSlots);
+        initDeclaredLocals();
         Arrays.fill(localRefs, null);
         if (refArgs != null) {
             System.arraycopy(refArgs, 0, localRefs, 0, refArgs.length);

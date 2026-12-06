@@ -1,6 +1,7 @@
 package run.endive.wasi;
 
 import static java.util.Collections.unmodifiableMap;
+import static java.util.Collections.unmodifiableSet;
 import static java.util.Objects.requireNonNull;
 
 import java.io.InputStream;
@@ -8,9 +9,11 @@ import java.io.OutputStream;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 public final class WasiOptions {
@@ -25,6 +28,7 @@ public final class WasiOptions {
     private final List<String> arguments;
     private final Map<String, String> environment;
     private final Map<String, Path> directories;
+    private final Set<String> readOnlyDirectories;
     private final boolean throwOnExit0;
 
     public static Builder builder() {
@@ -43,6 +47,7 @@ public final class WasiOptions {
             List<String> arguments,
             Map<String, String> environment,
             Map<String, Path> directories,
+            Set<String> readOnlyDirectories,
             boolean throwOnExit0) {
         this.random = requireNonNull(random);
         this.clock = requireNonNull(clock);
@@ -55,6 +60,7 @@ public final class WasiOptions {
         this.arguments = List.copyOf(arguments);
         this.environment = unmodifiableMap(new LinkedHashMap<>(environment));
         this.directories = unmodifiableMap(new LinkedHashMap<>(directories));
+        this.readOnlyDirectories = unmodifiableSet(new LinkedHashSet<>(readOnlyDirectories));
         this.throwOnExit0 = throwOnExit0;
     }
 
@@ -102,6 +108,14 @@ public final class WasiOptions {
         return directories;
     }
 
+    /**
+     * The guest names of the directories mapped read-only. Each one is also a key of
+     * {@link #directories()}.
+     */
+    public Set<String> readOnlyDirectories() {
+        return readOnlyDirectories;
+    }
+
     public boolean throwOnExit0() {
         return throwOnExit0;
     }
@@ -120,6 +134,7 @@ public final class WasiOptions {
         private List<String> arguments = List.of();
         private final Map<String, String> environment = new LinkedHashMap<>();
         private final Map<String, Path> directories = new LinkedHashMap<>();
+        private final Set<String> readOnlyDirectories = new LinkedHashSet<>();
         private boolean throwOnExit0 = true;
 
         private Builder() {}
@@ -196,8 +211,35 @@ public final class WasiOptions {
             return this;
         }
 
+        /**
+         * Maps a host directory into the guest with full read and write access.
+         */
         public Builder withDirectory(String guest, Path host) {
+            return withDirectory(guest, host, false);
+        }
+
+        /**
+         * Maps a host directory into the guest under the given name.
+         *
+         * <p>When {@code readOnly} is true, the guest can read and list everything under the
+         * directory, but every call that would change anything under it (create, write, rename, etc.)
+         * fails with {@code ENOTCAPABLE}. A read-only mapping only guards paths reached through
+         * it, so keep read-only and writable mappings on separate host trees.
+         *
+         * <p>Mapping the same guest name again replaces the earlier mapping, read-only flag
+         * included.
+         *
+         * @param guest the name the guest sees
+         * @param host the host directory
+         * @param readOnly whether the guest is kept from changing anything under it
+         */
+        public Builder withDirectory(String guest, Path host, boolean readOnly) {
             this.directories.put(guest, host);
+            if (readOnly) {
+                this.readOnlyDirectories.add(guest);
+            } else {
+                this.readOnlyDirectories.remove(guest);
+            }
             return this;
         }
 
@@ -219,6 +261,7 @@ public final class WasiOptions {
                     arguments,
                     environment,
                     directories,
+                    readOnlyDirectories,
                     throwOnExit0);
         }
     }

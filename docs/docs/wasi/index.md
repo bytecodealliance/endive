@@ -193,6 +193,22 @@ try (FileSystem fs = Jimfs.newFileSystem(Configuration.unix().toBuilder().setAtt
 }
 ```
 
+Pass `true` as the third argument to map a directory read-only. The guest can read files and list the directory, and every call that changes something under it (create, write, rename, etc.) fails with `ENOTCAPABLE`. Keep read-only and writable mappings on separate host trees, because a read-only mapping only guards paths reached through it.
+
+<!--
+```java
+new File("data").mkdirs();
+new File("lib").mkdirs();
+```
+-->
+
+```java
+var wasi = WasiOptions.builder().
+    withDirectory("/data", Path.of("data")).
+    withDirectory("/lib", Path.of("lib"), true).
+    build();
+```
+
 ## Supported functions
 
 If your module calls a WASI function that we don't support, or uses a feature that we don't support, we will throw a `WasmRuntimeException`.

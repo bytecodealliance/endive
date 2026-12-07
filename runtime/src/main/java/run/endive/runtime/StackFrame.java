@@ -231,7 +231,10 @@ public class StackFrame {
     }
 
     static void doControlTransfer(CtrlFrame ctrlFrame, MStack stack) {
-        var endResults = ctrlFrame.startValues + ctrlFrame.endValues; // unwind stack
+        doControlTransfer(ctrlFrame, ctrlFrame.endValues, stack);
+    }
+
+    static void doControlTransfer(CtrlFrame ctrlFrame, int endResults, MStack stack) {
         long[] returns = new long[endResults];
         Object[] returnRefs = new Object[endResults];
         Object[] stackRefArray = stack.refArray();

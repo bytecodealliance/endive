@@ -1653,13 +1653,8 @@ final class WasmAnalyzer {
             return Optional.empty();
         }
 
-        // for a backward jump, the initial loop parameters are dropped
-        int drop = stack.types().size() - scopeSize;
-
-        // do not drop the return values for a forward jump
-        if (forward) {
-            drop -= types.size();
-        }
+        // keep the results of a forward jump, or the params of a backward one
+        int drop = stack.types().size() - scopeSize - keep;
 
         if (drop <= 0) {
             return Optional.empty();
@@ -1710,7 +1705,6 @@ final class WasmAnalyzer {
         }
 
         var keepTypes = forward ? blockType.returns() : blockType.params();
-        int keep = keepTypes.size();
 
         var scopeSize = stack.scopeStackSize(scope);
         if (scopeSize == null) {
@@ -1719,10 +1713,7 @@ final class WasmAnalyzer {
 
         // reconstructed stack is [belowCount below-try values, keep caught values];
         // drop down to the target scope, like unwindStack
-        int drop = (belowCount + keep) - scopeSize;
-        if (forward) {
-            drop -= keep;
-        }
+        int drop = belowCount - scopeSize;
         if (drop <= 0) {
             return null;
         }

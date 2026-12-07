@@ -59,7 +59,7 @@ final class TypeStack {
     }
 
     public void enterScope(Instruction scope, FunctionType scopeType) {
-        scopes.put(scope, types().size());
+        scopes.put(scope, types().size() - scopeType.params().size());
 
         // restored stack when exiting "polymorphic" blocks after unconditional control transfer
         Deque<ValType> stack = new ArrayDeque<>(types());

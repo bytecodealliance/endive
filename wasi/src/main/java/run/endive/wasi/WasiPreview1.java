@@ -333,6 +333,8 @@ public final class WasiPreview1 implements Closeable {
                     channel.position(position);
                 }
             }
+        } catch (NonWritableChannelException e) {
+            return wasiResult(WasiErrno.ENOTCAPABLE);
         } catch (IOException e) {
             return wasiResult(WasiErrno.EIO);
         }
@@ -520,6 +522,8 @@ public final class WasiPreview1 implements Closeable {
             } finally {
                 channel.position(position);
             }
+        } catch (NonWritableChannelException e) {
+            return wasiResult(WasiErrno.ENOTCAPABLE);
         } catch (IOException e) {
             return wasiResult(WasiErrno.EIO);
         }

@@ -430,8 +430,8 @@ public class WasmModuleTest {
         var result = facSsa.apply(number);
         assertEquals(factorial(number), result[0]);
 
-        // IIUC: 3 values returning from last CALL + 1 result
-        assertEquals(4L, finalStackSize.get());
+        // acc, n and acc * n before the return
+        assertEquals(3L, finalStackSize.get());
     }
 
     @Test

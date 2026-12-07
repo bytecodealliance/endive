@@ -3124,7 +3124,7 @@ public class InterpreterMachine implements Machine {
         frame.pushCtrl(ctrlFrame);
         // a LOOP jumps back to the first instruction without passing through an END
         if (ctrlFrame.opCode == OpCode.LOOP) {
-            StackFrame.doControlTransfer(ctrlFrame, stack);
+            StackFrame.doControlTransfer(ctrlFrame, ctrlFrame.startValues, stack);
         }
     }
 

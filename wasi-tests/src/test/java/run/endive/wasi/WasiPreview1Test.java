@@ -508,6 +508,34 @@ public class WasiPreview1Test {
     }
 
     @Test
+    public void resizeWithoutWriteRightOnZeroFs() throws IOException {
+        try (var fs = newZeroFs()) {
+            assertResizeWithoutWriteRight(fs.getPath("test"));
+        }
+    }
+
+    @Test
+    public void resizeWithoutWriteRightOnHostFileSystem(@TempDir Path tempDir) throws IOException {
+        assertResizeWithoutWriteRight(tempDir.resolve("test"));
+    }
+
+    private static void assertResizeWithoutWriteRight(Path root) throws IOException {
+        createDirectory(root);
+        writeString(root.resolve("file"), "hello");
+        try (var wasi = wasiWithDirectory("test", root)) {
+            var memory = new ByteBufferMemory(new MemoryLimits(1));
+            long rights =
+                    WasiRights.FD_READ | WasiRights.FD_ALLOCATE | WasiRights.FD_FILESTAT_SET_SIZE;
+            int fd = openFile(wasi, memory, "file", 0, rights, 0);
+            int notCapable = WasiErrno.ENOTCAPABLE.value();
+            assertEquals(notCapable, wasi.fdFilestatSetSize(fd, 0));
+            assertEquals(notCapable, wasi.fdFilestatSetSize(fd, 10));
+            assertEquals(notCapable, wasi.fdAllocate(fd, 0, 10));
+        }
+        assertEquals("hello", readString(root.resolve("file")));
+    }
+
+    @Test
     public void createFileInSymlinkedDirectory(@TempDir Path tempDir) throws IOException {
         Path real = createDirectory(tempDir.resolve("real"));
         Path link = createSymbolicLink(tempDir.resolve("link"), real);

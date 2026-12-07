@@ -113,7 +113,8 @@ public final class WasiPreview1 implements Closeable {
 
         for (var entry : opts.directories().entrySet()) {
             byte[] name = entry.getKey().getBytes(UTF_8);
-            descriptors.allocate(new PreopenedDirectory(name, entry.getValue()));
+            boolean readOnly = opts.readOnlyDirectories().contains(entry.getKey());
+            descriptors.allocate(new PreopenedDirectory(name, entry.getValue(), readOnly));
         }
     }
 
@@ -314,6 +315,9 @@ public final class WasiPreview1 implements Closeable {
         if (!(descriptor instanceof OpenFile)) {
             throw unhandledDescriptor(descriptor);
         }
+        if (((OpenFile) descriptor).readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
 
         var channel = ((OpenFile) descriptor).channel();
         try {
@@ -497,6 +501,9 @@ public final class WasiPreview1 implements Closeable {
         if (!(descriptor instanceof OpenFile)) {
             throw unhandledDescriptor(descriptor);
         }
+        if (((OpenFile) descriptor).readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
 
         SeekableByteChannel channel = ((OpenFile) descriptor).channel();
         try {
@@ -531,6 +538,9 @@ public final class WasiPreview1 implements Closeable {
 
         if ((descriptor instanceof InStream) || (descriptor instanceof OutStream)) {
             return wasiResult(WasiErrno.EINVAL);
+        }
+        if (isReadOnly(descriptor)) {
+            return wasiResult(WasiErrno.EPERM);
         }
 
         var resolved = descriptorPath(descriptor);
@@ -672,6 +682,9 @@ public final class WasiPreview1 implements Closeable {
             throw unhandledDescriptor(descriptor);
         }
         var file = (OpenFile) descriptor;
+        if (file.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
 
         if (flagSet(file.fdFlags(), WasiFdFlags.APPEND)) {
             return wasiResult(WasiErrno.ENOTSUP);
@@ -950,6 +963,9 @@ public final class WasiPreview1 implements Closeable {
         if (descriptor instanceof Directory) {
             return wasiResult(WasiErrno.EISDIR);
         }
+        if (descriptor instanceof OpenFile && ((OpenFile) descriptor).readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
         if (!(descriptor instanceof DataWriter)) {
             throw unhandledDescriptor(descriptor);
         }
@@ -996,6 +1012,9 @@ public final class WasiPreview1 implements Closeable {
 
         if (rawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
+        }
+        if (directory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
         }
         var resolved = resolvePath(directory, rawPath, false);
         if (resolved.isError()) {
@@ -1083,6 +1102,9 @@ public final class WasiPreview1 implements Closeable {
         if (rawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
         }
+        if (directory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
         var resolved =
                 resolvePath(
                         directory, rawPath, flagSet(lookupFlags, WasiLookupFlags.SYMLINK_FOLLOW));
@@ -1125,6 +1147,9 @@ public final class WasiPreview1 implements Closeable {
 
         if (rawOldPath.isEmpty() || rawNewPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
+        }
+        if (oldDirectory.readOnly() || newDirectory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
         }
         var oldResolved =
                 resolvePath(
@@ -1208,6 +1233,14 @@ public final class WasiPreview1 implements Closeable {
         if (rawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
         }
+        // other write rights pass, since libraries ask for them on plain reads
+        if (directory.readOnly()
+                && (flagSet(rightsBase, WasiRights.FD_WRITE)
+                        || flagSet(openFlags, WasiOpenFlags.CREAT)
+                        || flagSet(openFlags, WasiOpenFlags.TRUNC)
+                        || flagSet(fdFlags, WasiFdFlags.APPEND))) {
+            return wasiResult(WasiErrno.EPERM);
+        }
 
         var resolved =
                 resolvePath(
@@ -1231,7 +1264,10 @@ public final class WasiPreview1 implements Closeable {
             if (flagSet(rightsBase, WasiRights.FD_WRITE)) {
                 return wasiResult(WasiErrno.EISDIR);
             }
-            int fd = descriptors.allocate(new OpenDirectory(directory.root(), resolved.names()));
+            int fd =
+                    descriptors.allocate(
+                            new OpenDirectory(
+                                    directory.root(), resolved.names(), directory.readOnly()));
             memory.writeI32(fdPtr, fd);
             return wasiResult(WasiErrno.ESUCCESS);
         }
@@ -1299,7 +1335,8 @@ public final class WasiPreview1 implements Closeable {
                                     channel,
                                     channelAppends,
                                     fdFlags,
-                                    rightsBase));
+                                    rightsBase,
+                                    directory.readOnly()));
         } catch (FileAlreadyExistsException e) {
             return wasiResult(WasiErrno.EEXIST);
         } catch (NoSuchFileException e) {
@@ -1375,6 +1412,9 @@ public final class WasiPreview1 implements Closeable {
         if (rawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
         }
+        if (directory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
         var resolved = resolvePath(directory, rawPath, false);
         if (resolved.isError()) {
             return resolved.error();
@@ -1427,6 +1467,9 @@ public final class WasiPreview1 implements Closeable {
 
         if (oldRawPath.isEmpty() || newRawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
+        }
+        if (oldDirectory.readOnly() || newDirectory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
         }
         var oldResolved = resolvePath(oldDirectory, oldRawPath, false);
         if (oldResolved.isError()) {
@@ -1499,6 +1542,9 @@ public final class WasiPreview1 implements Closeable {
         if (oldRawPath.isEmpty() || newRawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
         }
+        if (directory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
+        }
         if (oldRawPath.indexOf('\uFFFD') >= 0) {
             return wasiResult(WasiErrno.EILSEQ);
         }
@@ -1549,6 +1595,9 @@ public final class WasiPreview1 implements Closeable {
 
         if (rawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
+        }
+        if (directory.readOnly()) {
+            return wasiResult(WasiErrno.EPERM);
         }
         var resolved = resolvePath(directory, rawPath, false);
         if (resolved.isError()) {
@@ -2006,6 +2055,14 @@ public final class WasiPreview1 implements Closeable {
             names.removeFirst();
         }
         return names;
+    }
+
+    /** Whether the descriptor is a directory or file the guest may not change. */
+    private static boolean isReadOnly(Descriptor descriptor) {
+        if (descriptor instanceof Directory) {
+            return ((Directory) descriptor).readOnly();
+        }
+        return descriptor instanceof OpenFile && ((OpenFile) descriptor).readOnly();
     }
 
     /** Resolves a descriptor again, so that a replaced name cannot lead elsewhere. */

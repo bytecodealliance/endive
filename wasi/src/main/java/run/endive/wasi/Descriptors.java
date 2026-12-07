@@ -78,6 +78,9 @@ final class Descriptors {
         Path root();
 
         List<String> names();
+
+        /** Whether the guest is kept from changing anything under this directory. */
+        boolean readOnly();
     }
 
     static final class InStream implements Descriptor, DataReader {
@@ -134,10 +137,12 @@ final class Descriptors {
     static final class PreopenedDirectory implements Descriptor, Directory {
         private final byte[] name;
         private final Path root;
+        private final boolean readOnly;
 
-        public PreopenedDirectory(byte[] name, Path path) {
+        public PreopenedDirectory(byte[] name, Path path, boolean readOnly) {
             this.name = requireNonNull(name);
             this.root = followLink(path);
+            this.readOnly = readOnly;
         }
 
         // a symlinked preopen is followed once, as opening the directory would
@@ -165,15 +170,22 @@ final class Descriptors {
         public List<String> names() {
             return List.of();
         }
+
+        @Override
+        public boolean readOnly() {
+            return readOnly;
+        }
     }
 
     static final class OpenDirectory implements Descriptor, Directory {
         private final Path root;
         private final List<String> names;
+        private final boolean readOnly;
 
-        public OpenDirectory(Path root, List<String> names) {
+        public OpenDirectory(Path root, List<String> names, boolean readOnly) {
             this.root = requireNonNull(root);
             this.names = List.copyOf(names);
+            this.readOnly = readOnly;
         }
 
         @Override
@@ -185,6 +197,11 @@ final class Descriptors {
         public List<String> names() {
             return names;
         }
+
+        @Override
+        public boolean readOnly() {
+            return readOnly;
+        }
     }
 
     static final class OpenFile implements Descriptor, Closeable, DataReader, DataWriter {
@@ -194,6 +211,7 @@ final class Descriptors {
         private final boolean channelAppends;
         private int fdFlags;
         private final long rights;
+        private final boolean readOnly;
 
         public OpenFile(
                 Path root,
@@ -201,13 +219,15 @@ final class Descriptors {
                 FileChannel channel,
                 boolean channelAppends,
                 int fdFlags,
-                long rights) {
+                long rights,
+                boolean readOnly) {
             this.root = requireNonNull(root);
             this.names = List.copyOf(names);
             this.channel = requireNonNull(channel);
             this.channelAppends = channelAppends;
             this.fdFlags = fdFlags;
             this.rights = rights;
+            this.readOnly = readOnly;
         }
 
         public Path root() {
@@ -237,6 +257,11 @@ final class Descriptors {
 
         public long rights() {
             return rights;
+        }
+
+        /** Whether the file was opened under a read-only directory. */
+        public boolean readOnly() {
+            return readOnly;
         }
 
         @Override

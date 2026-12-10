@@ -2,6 +2,7 @@
 
 Organizations and projects using Endive (formerly Chicory) in production:
 
+* [TreeSitter4j](https://github.com/roastedroot/treesitter4j) - [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) API for Java 
 * [webassembly4j](https://github.com/tegmentum/webassembly4j) - Java WebAssembly Facade over multiple engines
 * [sqlite4j](https://github.com/roastedroot/sqlite4j) - Pure Java SQLite JDBC driver
 * [pglite4j](https://github.com/roastedroot/pglite4j) - Embedded PostgreSQL 17 in pure Java

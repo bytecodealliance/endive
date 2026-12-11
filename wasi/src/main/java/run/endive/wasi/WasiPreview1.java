@@ -141,12 +141,14 @@ public final class WasiPreview1 implements Closeable {
         for (int i = 0; i < guests.size(); i++) {
             byte[] name = guests.get(i).getBytes(UTF_8);
             boolean readOnly = opts.readOnlyDirectories().contains(guests.get(i));
+            boolean trusted = opts.trustedDirectories().contains(guests.get(i));
             if (outer[i] < 0) {
-                preopens.add(new PreopenedDirectory(name, roots.get(i), List.of(), readOnly));
+                preopens.add(
+                        new PreopenedDirectory(name, roots.get(i), List.of(), readOnly, trusted));
             } else {
                 Path root = roots.get(outer[i]);
                 var names = new ArrayList<>(namesAfter(reals.get(outer[i]), reals.get(i)));
-                preopens.add(new PreopenedDirectory(name, root, names, readOnly));
+                preopens.add(new PreopenedDirectory(name, root, names, readOnly, trusted));
             }
         }
         return preopens;
@@ -1371,25 +1373,31 @@ public final class WasiPreview1 implements Closeable {
             return resolved.error();
         }
         Path path = resolved.path();
-
-        if (flagSet(openFlags, WasiOpenFlags.DIRECTORY)
-                && !flagSet(lookupFlags, WasiLookupFlags.SYMLINK_FOLLOW)
-                && Files.isSymbolicLink(path)) {
-            return wasiResult(WasiErrno.ENOTDIR);
+        BasicFileAttributes attributes = resolved.attributes();
+        if (attributes == null) {
+            attributes = readAttributesOrNull(path, toLinkOptions(lookupFlags));
         }
 
-        if (!flagSet(lookupFlags, WasiLookupFlags.SYMLINK_FOLLOW) && Files.isSymbolicLink(path)) {
-            return wasiResult(WasiErrno.ELOOP);
+        if (!flagSet(lookupFlags, WasiLookupFlags.SYMLINK_FOLLOW)
+                && attributes != null
+                && attributes.isSymbolicLink()) {
+            return wasiResult(
+                    flagSet(openFlags, WasiOpenFlags.DIRECTORY)
+                            ? WasiErrno.ENOTDIR
+                            : WasiErrno.ELOOP);
         }
 
-        if (Files.isDirectory(path)) {
+        if (attributes != null && attributes.isDirectory()) {
             if (flagSet(rightsBase, WasiRights.FD_WRITE)) {
                 return wasiResult(WasiErrno.EISDIR);
             }
             int fd =
                     descriptors.allocate(
                             new OpenDirectory(
-                                    directory.root(), resolved.names(), directory.readOnly()));
+                                    directory.root(),
+                                    resolved.names(),
+                                    directory.readOnly(),
+                                    directory.trusted()));
             memory.writeI32(fdPtr, fd);
             return wasiResult(WasiErrno.ESUCCESS);
         }
@@ -1397,7 +1405,7 @@ public final class WasiPreview1 implements Closeable {
         if (rawPath.endsWith("/")) {
             return wasiResult(WasiErrno.ENOTDIR);
         }
-        if (flagSet(openFlags, WasiOpenFlags.DIRECTORY) && Files.exists(path)) {
+        if (flagSet(openFlags, WasiOpenFlags.DIRECTORY) && attributes != null) {
             return wasiResult(WasiErrno.ENOTDIR);
         }
 
@@ -1458,7 +1466,8 @@ public final class WasiPreview1 implements Closeable {
                                     channelAppends,
                                     fdFlags,
                                     rightsBase,
-                                    directory.readOnly()));
+                                    directory.readOnly(),
+                                    directory.trusted()));
         } catch (FileAlreadyExistsException e) {
             return wasiResult(WasiErrno.EEXIST);
         } catch (NoSuchFileException e) {
@@ -1664,7 +1673,8 @@ public final class WasiPreview1 implements Closeable {
         if (oldRawPath.isEmpty() || newRawPath.isEmpty()) {
             return wasiResult(WasiErrno.ENOENT);
         }
-        if (directory.readOnly()) {
+        // links under a trusted directory are not checked, so only the host makes them
+        if (directory.readOnly() || directory.trusted()) {
             return wasiResult(WasiErrno.EPERM);
         }
         if (oldRawPath.indexOf('\uFFFD') >= 0) {
@@ -2041,17 +2051,24 @@ public final class WasiPreview1 implements Closeable {
     private static final class ResolvedPath {
         private final Path path;
         private final List<String> names;
+        private final BasicFileAttributes attributes;
         private final int error;
 
         ResolvedPath(Path path, List<String> names) {
+            this(path, names, null);
+        }
+
+        ResolvedPath(Path path, List<String> names, BasicFileAttributes attributes) {
             this.path = path;
             this.names = names;
+            this.attributes = attributes;
             this.error = 0;
         }
 
         ResolvedPath(int error) {
             this.path = null;
             this.names = null;
+            this.attributes = null;
             this.error = error;
         }
 
@@ -2071,6 +2088,11 @@ public final class WasiPreview1 implements Closeable {
         List<String> names() {
             return names;
         }
+
+        /** The attributes of the path, read without following it, or null if not read. */
+        BasicFileAttributes attributes() {
+            return attributes;
+        }
     }
 
     /** Resolves a guest path name by name, keeping ".." and symbolic links inside the directory. */
@@ -2083,12 +2105,16 @@ public final class WasiPreview1 implements Closeable {
         if (guestPath == null) {
             return new ResolvedPath(wasiResult(WasiErrno.EPERM));
         }
+        if (directory.trusted()) {
+            return resolveNames(directory, guestPath);
+        }
 
         var start = walkDirectories(directory.root(), directory.names());
         if (start.isError()) {
             return start;
         }
         Path current = start.path();
+        BasicFileAttributes currentAttributes = null;
         List<String> names = new ArrayList<>(start.names());
         Deque<Path> parents = new ArrayDeque<>();
         Deque<String> pending = names(guestPath);
@@ -2104,6 +2130,7 @@ public final class WasiPreview1 implements Closeable {
                         return new ResolvedPath(wasiResult(WasiErrno.EPERM));
                     }
                     current = parents.pop();
+                    currentAttributes = null;
                     names.remove(names.size() - 1);
                     continue;
                 }
@@ -2127,6 +2154,7 @@ public final class WasiPreview1 implements Closeable {
                             return new ResolvedPath(wasiResult(WasiErrno.EPERM));
                         }
                         current = start.path();
+                        currentAttributes = null;
                         names = new ArrayList<>(start.names());
                         parents.clear();
                     }
@@ -2143,11 +2171,28 @@ public final class WasiPreview1 implements Closeable {
                 parents.push(current);
                 names.add(name);
                 current = next;
+                currentAttributes = attributes;
             }
         } catch (IOException e) {
             return new ResolvedPath(wasiResult(WasiErrno.EIO));
         }
-        return new ResolvedPath(current, names);
+        return new ResolvedPath(current, names, currentAttributes);
+    }
+
+    /** Resolves a guest path by its names alone, for a file system that confines the guest. */
+    private ResolvedPath resolveNames(Directory directory, Path guestPath) {
+        List<String> names = new ArrayList<>(directory.names());
+        for (String name : names(guestPath)) {
+            if (name.equals("..")) {
+                if (names.size() == directory.names().size()) {
+                    return new ResolvedPath(wasiResult(WasiErrno.EPERM));
+                }
+                names.remove(names.size() - 1);
+            } else if (!name.equals(".")) {
+                names.add(name);
+            }
+        }
+        return new ResolvedPath(pathOf(directory.root(), names), names);
     }
 
     /**
@@ -2192,6 +2237,9 @@ public final class WasiPreview1 implements Closeable {
         if (descriptor instanceof OpenFile) {
             var file = (OpenFile) descriptor;
             List<String> names = file.names();
+            if (file.trusted()) {
+                return new ResolvedPath(pathOf(file.root(), names), names);
+            }
             var parent = walkDirectories(file.root(), names.subList(0, names.size() - 1));
             if (parent.isError()) {
                 return parent;
@@ -2200,6 +2248,10 @@ public final class WasiPreview1 implements Closeable {
         }
         if (descriptor instanceof Directory) {
             var directory = (Directory) descriptor;
+            if (directory.trusted()) {
+                return new ResolvedPath(
+                        pathOf(directory.root(), directory.names()), directory.names());
+            }
             return walkDirectories(directory.root(), directory.names());
         }
         throw unhandledDescriptor(descriptor);
@@ -2231,6 +2283,23 @@ public final class WasiPreview1 implements Closeable {
             return null;
         }
         return parsed.getRoot() == null ? parsed : null;
+    }
+
+    private static Path pathOf(Path root, List<String> names) {
+        Path path = root;
+        for (String name : names) {
+            path = path.resolve(name);
+        }
+        return path;
+    }
+
+    // null when missing or unreadable, as Files.isDirectory and Files.isSymbolicLink have it
+    private static BasicFileAttributes readAttributesOrNull(Path path, LinkOption... options) {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, options);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static BasicFileAttributes lstat(Path path) throws IOException {

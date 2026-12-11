@@ -111,10 +111,128 @@ public final class WasiPreview1 implements Closeable {
         descriptors.allocate(new OutStream(opts.stdout(), opts.stdoutIsTty()));
         descriptors.allocate(new OutStream(opts.stderr(), opts.stderrIsTty()));
 
-        for (var entry : opts.directories().entrySet()) {
-            byte[] name = entry.getKey().getBytes(UTF_8);
-            boolean readOnly = opts.readOnlyDirectories().contains(entry.getKey());
-            descriptors.allocate(new PreopenedDirectory(name, entry.getValue(), readOnly));
+        for (var directory : preopens(opts)) {
+            descriptors.allocate(directory);
+        }
+    }
+
+    // A directory inside another starts from the outermost one, and the names leading to it are
+    // checked on every call; one whose path leads through a mapped directory uses its real path.
+    private static List<PreopenedDirectory> preopens(WasiOptions opts) {
+        List<String> guests = new ArrayList<>(opts.directories().keySet());
+        List<Path> roots = new ArrayList<>();
+        List<Path> reals = new ArrayList<>();
+        for (Path path : opts.directories().values()) {
+            roots.add(followLink(path));
+            reals.add(realPath(path, new int[] {MAX_SYMLINKS}));
+        }
+        int[] outer = new int[guests.size()];
+        for (int i = 0; i < guests.size(); i++) {
+            outer[i] = outermost(reals, i);
+            Path root = roots.get(i);
+            if (outer[i] < 0
+                    && !root.toAbsolutePath().equals(reals.get(i))
+                    && passesThrough(root, reals, new int[] {MAX_SYMLINKS})) {
+                roots.set(i, reals.get(i));
+            }
+        }
+
+        List<PreopenedDirectory> preopens = new ArrayList<>();
+        for (int i = 0; i < guests.size(); i++) {
+            byte[] name = guests.get(i).getBytes(UTF_8);
+            boolean readOnly = opts.readOnlyDirectories().contains(guests.get(i));
+            if (outer[i] < 0) {
+                preopens.add(new PreopenedDirectory(name, roots.get(i), List.of(), readOnly));
+            } else {
+                Path root = roots.get(outer[i]);
+                var names = new ArrayList<>(namesAfter(reals.get(outer[i]), reals.get(i)));
+                preopens.add(new PreopenedDirectory(name, root, names, readOnly));
+            }
+        }
+        return preopens;
+    }
+
+    // a symlinked preopen is followed once, as opening the directory would
+    private static Path followLink(Path path) {
+        if (!Files.isSymbolicLink(path)) {
+            return path;
+        }
+        try {
+            return path.toRealPath();
+        } catch (IOException e) {
+            return path;
+        }
+    }
+
+    // a missing directory is placed where its links lead
+    private static Path realPath(Path path, int[] links) {
+        try {
+            return path.toRealPath();
+        } catch (IOException e) {
+            // missing, or a link to something missing
+        }
+        Path absolute = path.toAbsolutePath();
+        Path parent = absolute.getParent();
+        if (parent == null) {
+            return absolute;
+        }
+        Path directory = realPath(parent, links);
+        Path next = directory.resolve(absolute.getFileName()).normalize();
+        if (Files.isSymbolicLink(next) && links[0]-- > 0) {
+            try {
+                return realPath(directory.resolve(Files.readSymbolicLink(next)), links);
+            } catch (IOException e) {
+                return next;
+            }
+        }
+        return next;
+    }
+
+    // the index of the outermost other directory containing the one at index, or -1
+    private static int outermost(List<Path> reals, int index) {
+        Path real = reals.get(index);
+        int outer = -1;
+        for (int i = 0; i < reals.size(); i++) {
+            Path other = reals.get(i);
+            if (other.getFileSystem().equals(real.getFileSystem())
+                    && real.startsWith(other)
+                    && !real.equals(other)
+                    && (outer < 0 || other.getNameCount() < reals.get(outer).getNameCount())) {
+                outer = i;
+            }
+        }
+        return outer;
+    }
+
+    // whether resolving the path looks a name up in one of the directories or below them
+    private static boolean passesThrough(Path path, List<Path> directories, int[] links) {
+        Path absolute = path.toAbsolutePath();
+        Path parent = absolute.getParent();
+        if (parent == null) {
+            return false;
+        }
+        if (passesThrough(parent, directories, links)) {
+            return true;
+        }
+        Path directory = realPath(parent, links);
+        for (Path other : directories) {
+            if (other.getFileSystem().equals(directory.getFileSystem())
+                    && directory.startsWith(other)) {
+                return true;
+            }
+        }
+        Path next = directory.resolve(absolute.getFileName());
+        if (!Files.isSymbolicLink(next)) {
+            return false;
+        }
+        if (links[0]-- <= 0) {
+            return true;
+        }
+        try {
+            return passesThrough(
+                    directory.resolve(Files.readSymbolicLink(next)), directories, links);
+        } catch (IOException e) {
+            return true;
         }
     }
 

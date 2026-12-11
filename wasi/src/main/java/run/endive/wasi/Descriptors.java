@@ -8,7 +8,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -137,24 +136,14 @@ final class Descriptors {
     static final class PreopenedDirectory implements Descriptor, Directory {
         private final byte[] name;
         private final Path root;
+        private final List<String> names;
         private final boolean readOnly;
 
-        public PreopenedDirectory(byte[] name, Path path, boolean readOnly) {
+        public PreopenedDirectory(byte[] name, Path root, List<String> names, boolean readOnly) {
             this.name = requireNonNull(name);
-            this.root = followLink(path);
+            this.root = requireNonNull(root);
+            this.names = List.copyOf(names);
             this.readOnly = readOnly;
-        }
-
-        // a symlinked preopen is followed once, as opening the directory would
-        private static Path followLink(Path path) {
-            if (!Files.isSymbolicLink(path)) {
-                return path;
-            }
-            try {
-                return path.toRealPath();
-            } catch (IOException e) {
-                return path;
-            }
         }
 
         public byte[] name() {
@@ -168,7 +157,7 @@ final class Descriptors {
 
         @Override
         public List<String> names() {
-            return List.of();
+            return names;
         }
 
         @Override

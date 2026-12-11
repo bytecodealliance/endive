@@ -1,5 +1,7 @@
 package run.endive.wasi;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.file.Files.createDirectories;
 import static java.nio.file.Files.createDirectory;
 import static java.nio.file.Files.createSymbolicLink;
 import static java.nio.file.Files.exists;
@@ -15,6 +17,7 @@ import io.roastedroot.zerofs.Configuration;
 import io.roastedroot.zerofs.ZeroFs;
 import java.io.IOException;
 import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.stream.Stream;
@@ -30,7 +33,14 @@ public class WasiPathResolutionTest {
     private static final int ENOENT = WasiErrno.ENOENT.value();
     private static final int EEXIST = WasiErrno.EEXIST.value();
     private static final int SUCCESS = WasiErrno.ESUCCESS.value();
+    private static final int EBUSY = WasiErrno.EBUSY.value();
+    private static final int EINVAL = WasiErrno.EINVAL.value();
     private static final int FOLLOW = WasiLookupFlags.SYMLINK_FOLLOW;
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
+
+    private static final int IOVS = 256;
+    private static final int DATA = 512;
+    private static final int COUNT_PTR = 1024;
 
     private final ByteBufferMemory memory = new ByteBufferMemory(new MemoryLimits(1));
 
@@ -216,6 +226,306 @@ public class WasiPathResolutionTest {
     }
 
     @Test
+    public void nestedPreopenDoesNotFollowReplacedRoot(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    createDirectory(sandbox.resolve("cache"));
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "cache"))) {
+                        assertEquals(SUCCESS, wasi.pathRename(3, "cache", 3, "cache.old"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+                        assertNotFound(wasi, 4, true);
+                    }
+
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void deeplyNestedPreopenDoesNotFollowReplacedNames(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    createDirectories(sandbox.resolve("a/b"));
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "a/b"))) {
+                        assertEquals(SUCCESS, wasi.pathRename(3, "a/b", 3, "a/b.old"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("../../outside", 3, "a/b"));
+                        assertNotFound(wasi, 4, true);
+
+                        assertEquals(SUCCESS, wasi.pathUnlinkFile(3, "a/b"));
+                        assertEquals(SUCCESS, wasi.pathRename(3, "a/b.old", 3, "a/b"));
+                        assertEquals(SUCCESS, wasi.fdFilestatGet(memory, 4, 0));
+
+                        assertEquals(SUCCESS, wasi.pathRename(3, "a", 3, "a.old"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(3, "x"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("../../outside", 3, "x/b"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("x", 3, "a"));
+                        assertNotFound(wasi, 4, true);
+                    }
+
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void readOnlyNestedPreopenDoesNotFollowReplacedRoot(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    createDirectory(sandbox.resolve("cache"));
+                    var options =
+                            WasiOptions.builder()
+                                    .withDirectory("/sandbox", sandbox)
+                                    .withReadOnlyDirectory("/cache", sandbox.resolve("cache"));
+
+                    try (var wasi = wasi(options)) {
+                        assertEquals(SUCCESS, wasi.pathRename(3, "cache", 3, "cache.old"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+                        assertNotFound(wasi, 4, false);
+                    }
+                });
+    }
+
+    @Test
+    public void missingNestedPreopenCannotBeALink(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "cache"))) {
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+                        assertNotFound(wasi, 4, true);
+
+                        // once created as a directory, it can be used
+                        assertEquals(SUCCESS, wasi.pathUnlinkFile(3, "cache"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(3, "cache"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(4, "created"));
+                    }
+
+                    assertTrue(exists(sandbox.resolve("cache/created")));
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void descriptorsUnderNestedPreopenDoNotFollowReplacedRoot(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    createDirectory(sandbox.resolve("cache"));
+                    writeString(sandbox.resolve("cache/secret.txt"), "cached");
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "cache"))) {
+                        int dirFd = openFd(wasi, 4, ".", WasiOpenFlags.DIRECTORY);
+                        // Windows cannot rename a directory while a file in it is open
+                        int fileFd = windowsHost(sandbox) ? -1 : openFd(wasi, 4, "secret.txt", 0);
+                        assertEquals(SUCCESS, wasi.pathRename(3, "cache", 3, "cache.old"));
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+
+                        assertNotFound(wasi, dirFd, true);
+                        if (fileFd >= 0) {
+                            assertEquals(ENOENT, wasi.fdFilestatGet(memory, fileFd, 0));
+                            assertEquals(
+                                    ENOENT,
+                                    wasi.fdFilestatSetTimes(fileFd, 0, 0, WasiFstFlags.MTIM));
+                        }
+                    }
+
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void preopenReachedThroughAnotherKeepsItsDirectory(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    // the inner directory lies elsewhere, but its path goes through the outer one
+                    Path elsewhere = createDirectory(sandbox.resolveSibling("elsewhere"));
+                    createDirectory(elsewhere.resolve("cache"));
+                    createSymbolicLink(sandbox.resolve("link"), elsewhere.toAbsolutePath());
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "link/cache"))) {
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+                        assertEquals(SUCCESS, wasi.pathRename(3, "link", 3, "link.old"));
+                        assertEquals(SUCCESS, wasi.pathSymlink(".", 3, "link"));
+                        assertEquals(ENOENT, open(wasi, 4, 0, "secret.txt"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(4, "created"));
+                    }
+
+                    assertTrue(exists(elsewhere.resolve("cache/created")));
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void preopenReachedThroughItselfKeepsItsDirectory(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    // Windows drops ".." before it follows links
+                    if (windowsHost(sandbox)) {
+                        return;
+                    }
+                    createDirectory(sandbox.resolve("sub"));
+                    createSymbolicLink(
+                            sandbox.resolve("link"), sandbox.getFileSystem().getPath("sub"));
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(sandbox.resolve("link/.."))) {
+                        assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "replacement"));
+                        assertEquals(SUCCESS, wasi.pathRename(3, "replacement", 3, "link"));
+                        assertEquals(ENOENT, open(wasi, 3, 0, "outside/secret.txt"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(3, "created"));
+                    }
+
+                    assertTrue(exists(sandbox.resolve("created")));
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void symlinkedNestedPreopenDoesNotFollowReplacedRoot(@TempDir Path tempDir)
+            throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    Path root = sandbox.toAbsolutePath();
+                    createDirectory(sandbox.resolve("cache"));
+                    Path link = createSymbolicLink(sandbox.resolveSibling("link"), root);
+                    Path existing =
+                            createSymbolicLink(
+                                    sandbox.resolveSibling("existing"), root.resolve("cache"));
+                    Path missing =
+                            createSymbolicLink(
+                                    sandbox.resolveSibling("missing"), root.resolve("later"));
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    for (Path inner : new Path[] {link.resolve("cache"), existing, missing}) {
+                        var options =
+                                WasiOptions.builder()
+                                        .withDirectory("/sandbox", sandbox)
+                                        .withDirectory("/cache", inner);
+                        try (var wasi = wasi(options)) {
+                            assertEquals(SUCCESS, wasi.pathRename(3, "cache", 3, "cache.old"));
+                            assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "cache"));
+                            assertEquals(SUCCESS, wasi.pathSymlink("../outside", 3, "later"));
+                            assertNotFound(wasi, 4, true);
+
+                            assertEquals(SUCCESS, wasi.pathUnlinkFile(3, "cache"));
+                            assertEquals(SUCCESS, wasi.pathUnlinkFile(3, "later"));
+                            assertEquals(SUCCESS, wasi.pathRename(3, "cache.old", 3, "cache"));
+                        }
+                    }
+
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void nestedPreopensWork(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    Path root = sandbox.toAbsolutePath();
+                    createDirectory(sandbox.resolve("cache"));
+                    writeString(sandbox.resolve("file.txt"), "outer");
+                    createSymbolicLink(sandbox.resolve("cache/inner"), root.resolve("cache/g"));
+                    createSymbolicLink(sandbox.resolve("cache/outer"), root.resolve("file.txt"));
+
+                    try (var wasi = wasi(nested(sandbox, "cache"))) {
+                        int out =
+                                openFd(
+                                        wasi,
+                                        3,
+                                        "cache/f",
+                                        WasiOpenFlags.CREAT,
+                                        WasiRights.FD_WRITE);
+                        write(wasi, out, "shared");
+                        int in = openFd(wasi, 4, "f", 0);
+                        assertEquals("shared", read(wasi, in));
+
+                        openFd(wasi, 4, ".", WasiOpenFlags.DIRECTORY);
+                        assertEquals(SUCCESS, wasi.fdPrestatDirName(memory, 4, DATA, 6));
+                        assertEquals("/cache", new String(memory.readBytes(DATA, 6), UTF_8));
+
+                        assertEquals(SUCCESS, wasi.pathRename(4, "f", 4, "g"));
+                        assertEquals(SUCCESS, open(wasi, 4, FOLLOW, "inner"));
+                        assertEquals(EBUSY, wasi.pathRename(4, ".", 4, "h"));
+                        assertEquals(EINVAL, wasi.pathRemoveDirectory(4, "."));
+                        assertEquals(EPERM, open(wasi, 4, 0, "../file.txt"));
+                        // absolute links are still followed only below the inner directory
+                        assertEquals(EPERM, open(wasi, 4, FOLLOW, "outer"));
+                        assertEquals(SUCCESS, open(wasi, 3, FOLLOW, "cache/outer"));
+                    }
+
+                    assertEquals("shared", readString(sandbox.resolve("cache/g")));
+                });
+    }
+
+    @Test
+    public void nestedPreopensKeepTheirOwnReadOnlyFlag(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    createDirectory(sandbox.resolve("cache"));
+                    var readOnlyInner =
+                            WasiOptions.builder()
+                                    .withDirectory("/sandbox", sandbox)
+                                    .withReadOnlyDirectory("/cache", sandbox.resolve("cache"));
+                    try (var wasi = wasi(readOnlyInner)) {
+                        assertEquals(EPERM, wasi.pathCreateDirectory(4, "a"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(3, "cache/b"));
+                    }
+
+                    var readOnlyOuter =
+                            WasiOptions.builder()
+                                    .withReadOnlyDirectory("/sandbox", sandbox)
+                                    .withDirectory("/cache", sandbox.resolve("cache"));
+                    try (var wasi = wasi(readOnlyOuter)) {
+                        assertEquals(EPERM, wasi.pathCreateDirectory(3, "cache/c"));
+                        assertEquals(SUCCESS, wasi.pathCreateDirectory(4, "d"));
+                    }
+
+                    assertFalse(exists(sandbox.resolve("cache/a")));
+                    assertTrue(exists(sandbox.resolve("cache/b")));
+                    assertFalse(exists(sandbox.resolve("cache/c")));
+                    assertTrue(exists(sandbox.resolve("cache/d")));
+                });
+    }
+
+    @Test
+    public void sameDirectoryMappedTwice(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    var options =
+                            WasiOptions.builder()
+                                    .withDirectory("/a", sandbox)
+                                    .withDirectory("/b", sandbox);
+                    try (var wasi = wasi(options)) {
+                        int out = openFd(wasi, 3, "f", WasiOpenFlags.CREAT, WasiRights.FD_WRITE);
+                        write(wasi, out, "shared");
+                        assertEquals("shared", read(wasi, openFd(wasi, 4, "f", 0)));
+                        assertEquals(EBUSY, wasi.pathRename(4, ".", 3, "g"));
+                        assertEquals(EPERM, open(wasi, 4, 0, "../outside/secret.txt"));
+                    }
+                });
+    }
+
+    @Test
     public void preopenedSymlinkIsADirectory(@TempDir Path tempDir) throws IOException {
         onBothFileSystems(
                 tempDir,
@@ -263,18 +573,77 @@ public class WasiPathResolutionTest {
         body.run(sandbox, outside);
     }
 
+    private static boolean windowsHost(Path path) {
+        return WINDOWS && path.getFileSystem() == FileSystems.getDefault();
+    }
+
     private int open(WasiPreview1 wasi, int dirFd, int lookupFlags, String path) {
         return wasi.pathOpen(memory, dirFd, lookupFlags, path, 0, WasiRights.FD_READ, 0, 0, 0);
     }
 
     private int openFd(WasiPreview1 wasi, String path, int openFlags) {
-        assertEquals(
-                SUCCESS, wasi.pathOpen(memory, 3, 0, path, openFlags, WasiRights.FD_READ, 0, 0, 0));
+        return openFd(wasi, 3, path, openFlags);
+    }
+
+    private int openFd(WasiPreview1 wasi, int dirFd, String path, int openFlags) {
+        return openFd(wasi, dirFd, path, openFlags, WasiRights.FD_READ);
+    }
+
+    private int openFd(WasiPreview1 wasi, int dirFd, String path, int openFlags, long rights) {
+        assertEquals(SUCCESS, wasi.pathOpen(memory, dirFd, 0, path, openFlags, rights, 0, 0, 0));
         return memory.readInt(0);
     }
 
+    private void write(WasiPreview1 wasi, int fd, String data) {
+        byte[] bytes = data.getBytes(UTF_8);
+        memory.write(DATA, bytes);
+        memory.writeI32(IOVS, DATA);
+        memory.writeI32(IOVS + 4, bytes.length);
+        assertEquals(SUCCESS, wasi.fdWrite(memory, fd, IOVS, 1, COUNT_PTR));
+    }
+
+    private String read(WasiPreview1 wasi, int fd) {
+        memory.writeI32(IOVS, DATA);
+        memory.writeI32(IOVS + 4, 64);
+        assertEquals(SUCCESS, wasi.fdRead(memory, fd, IOVS, 1, COUNT_PTR));
+        return new String(memory.readBytes(DATA, memory.readInt(COUNT_PTR)), UTF_8);
+    }
+
+    // a directory descriptor whose directory was replaced by a link to outside
+    private void assertNotFound(WasiPreview1 wasi, int fd, boolean writable) {
+        assertEquals(ENOENT, open(wasi, fd, 0, "secret.txt"));
+        assertEquals(ENOENT, wasi.fdReaddir(memory, fd, 0, 64, 0, 128));
+        assertEquals(ENOENT, wasi.pathFilestatGet(memory, fd, 0, "secret.txt", 0));
+        assertEquals(ENOENT, wasi.fdFilestatGet(memory, fd, 0));
+        if (writable) {
+            assertEquals(
+                    ENOENT,
+                    wasi.pathFilestatSetTimes(fd, 0, "secret.txt", 0, 0, WasiFstFlags.MTIM));
+            assertEquals(ENOENT, wasi.pathCreateDirectory(fd, "created"));
+            assertEquals(ENOENT, wasi.pathUnlinkFile(fd, "secret.txt"));
+        }
+    }
+
+    private static void assertUnchanged(Path outside, FileTime secretTime) throws IOException {
+        assertEquals("secret", readString(outside.resolve("secret.txt")));
+        assertEquals(secretTime, getLastModifiedTime(outside.resolve("secret.txt")));
+        try (Stream<Path> entries = java.nio.file.Files.list(outside)) {
+            assertEquals(1, entries.count());
+        }
+    }
+
+    // the outer directory is fd 3 and the inner one fd 4
+    private static WasiOptions.Builder nested(Path sandbox, String inner) {
+        return WasiOptions.builder()
+                .withDirectory("/sandbox", sandbox)
+                .withDirectory("/cache", sandbox.resolve(inner));
+    }
+
     private static WasiPreview1 wasi(Path directory) {
-        var options = WasiOptions.builder().withDirectory("/sandbox", directory).build();
-        return WasiPreview1.builder().withOptions(options).build();
+        return wasi(WasiOptions.builder().withDirectory("/sandbox", directory));
+    }
+
+    private static WasiPreview1 wasi(WasiOptions.Builder options) {
+        return WasiPreview1.builder().withOptions(options.build()).build();
     }
 }

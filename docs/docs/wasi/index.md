@@ -209,6 +209,8 @@ var wasi = WasiOptions.builder().
     build();
 ```
 
+Use `withTrustedDirectory` for a directory on a file system that confines the guest by itself, such as an in-memory file system created for that guest alone, or one without symbolic links. Guest paths under it are resolved by their names, without reading the file system for each name: `..` still cannot leave the directory, but symbolic links are followed by the file system wherever they lead, and the guest cannot create any (`EPERM`). The default file system cannot be trusted, and every other directory mapped from the same file system must be trusted too. Combine it with `withReadOnlyDirectory` to also keep the guest from changing the directory.
+
 ## Supported functions
 
 If your module calls a WASI function that we don't support, or uses a feature that we don't support, we will throw a `WasmRuntimeException`.

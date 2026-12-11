@@ -6,6 +6,8 @@ import static java.util.Objects.requireNonNull;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.LinkedHashMap;
@@ -29,6 +31,7 @@ public final class WasiOptions {
     private final Map<String, String> environment;
     private final Map<String, Path> directories;
     private final Set<String> readOnlyDirectories;
+    private final Set<String> trustedDirectories;
     private final boolean throwOnExit0;
 
     public static Builder builder() {
@@ -48,6 +51,7 @@ public final class WasiOptions {
             Map<String, String> environment,
             Map<String, Path> directories,
             Set<String> readOnlyDirectories,
+            Set<String> trustedDirectories,
             boolean throwOnExit0) {
         this.random = requireNonNull(random);
         this.clock = requireNonNull(clock);
@@ -61,6 +65,7 @@ public final class WasiOptions {
         this.environment = unmodifiableMap(new LinkedHashMap<>(environment));
         this.directories = unmodifiableMap(new LinkedHashMap<>(directories));
         this.readOnlyDirectories = unmodifiableSet(new LinkedHashSet<>(readOnlyDirectories));
+        this.trustedDirectories = unmodifiableSet(new LinkedHashSet<>(trustedDirectories));
         this.throwOnExit0 = throwOnExit0;
     }
 
@@ -113,6 +118,11 @@ public final class WasiOptions {
         return readOnlyDirectories;
     }
 
+    /** The guest names of the directories whose file system confines the guest. */
+    Set<String> trustedDirectories() {
+        return trustedDirectories;
+    }
+
     public boolean throwOnExit0() {
         return throwOnExit0;
     }
@@ -132,6 +142,7 @@ public final class WasiOptions {
         private final Map<String, String> environment = new LinkedHashMap<>();
         private final Map<String, Path> directories = new LinkedHashMap<>();
         private final Set<String> readOnlyDirectories = new LinkedHashSet<>();
+        private final Set<String> trustedDirectories = new LinkedHashSet<>();
         private boolean throwOnExit0 = true;
 
         private Builder() {}
@@ -211,6 +222,7 @@ public final class WasiOptions {
         public Builder withDirectory(String guest, Path host) {
             this.directories.put(guest, host);
             this.readOnlyDirectories.remove(guest);
+            this.trustedDirectories.remove(guest);
             return this;
         }
 
@@ -221,12 +233,44 @@ public final class WasiOptions {
             return this;
         }
 
+        /**
+         * Maps a directory on a file system that confines the guest by itself, such as one created
+         * for this guest alone. Guest paths under it are resolved by their names, without checking
+         * symbolic links: the file system follows them wherever they lead, and the guest cannot
+         * create any. The default file system cannot be trusted, and every other directory mapped
+         * from the same file system must be trusted too. Use {@link #withReadOnlyDirectory} as well
+         * to also keep the guest from changing it.
+         */
+        public Builder withTrustedDirectory(String guest, Path host) {
+            this.directories.put(guest, host);
+            this.trustedDirectories.add(guest);
+            return this;
+        }
+
         public Builder withThrowOnExit0(boolean throwOnExit0) {
             this.throwOnExit0 = throwOnExit0;
             return this;
         }
 
         public WasiOptions build() {
+            for (String guest : trustedDirectories) {
+                FileSystem fileSystem = directories.get(guest).getFileSystem();
+                if (fileSystem == FileSystems.getDefault()) {
+                    throw new IllegalArgumentException(
+                            "A trusted directory cannot be on the default file system: " + guest);
+                }
+                for (var entry : directories.entrySet()) {
+                    if (!trustedDirectories.contains(entry.getKey())
+                            && entry.getValue().getFileSystem().equals(fileSystem)) {
+                        throw new IllegalArgumentException(
+                                "A trusted directory cannot share its file system with one that is"
+                                        + " not trusted: "
+                                        + guest
+                                        + ", "
+                                        + entry.getKey());
+                    }
+                }
+            }
             return new WasiOptions(
                     random,
                     clock,
@@ -240,6 +284,7 @@ public final class WasiOptions {
                     environment,
                     directories,
                     readOnlyDirectories,
+                    trustedDirectories,
                     throwOnExit0);
         }
     }

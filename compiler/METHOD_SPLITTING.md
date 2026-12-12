@@ -37,12 +37,13 @@ branch.
 1. The function has more than 200 instructions.
 2. It has no reference-typed (GC) parameters, results or locals, and not so many parameters that
    they are passed as a `long[]`.
-3. It is measured: emitted once into a throwaway ASM `MethodNode`, recording the bytecode size after
-   each instruction. `CodeSizeCounter` is an estimate that is usually a little high: it counts 2
-   bytes for every local access and 3 padding bytes for every switch.
+3. It is measured: emitted once into a throwaway ASM `MethodNode`, then written into a throwaway
+   class to get the bytecode size after each instruction.
 4. The total is over the limit: `endive.hugeMethodLimit` (default 8000), capped at 48000.
 5. ASM's `Analyzer` computes the operand-stack types at every label.
 6. A direct split is tried; if it finds no plan, a trampoline split.
+7. The plan is measured, and planned again if a chunk is over the limit (see
+   [Measuring a plan](#measuring-a-plan)).
 
 ## Direct split
 
@@ -109,8 +110,9 @@ static int func_7(int p0, Memory m, Instance i) {
             case 0: r = chunk0_func_7(frame, m, i); break;
             case 1: r = chunk1_func_7(frame, m, i); break;
             // ...
+            default: return 0;                  // not reached
         }
-        if (frame[L] == DONE) return r;
+        if (frame[L] == DONE) return r;         // emitted once, after all the cases
     }
 }
 
@@ -128,6 +130,11 @@ exit:
 }
 ```
 
+When the driver does not fit the limit, the chunks are split into the fewest even groups whose
+drivers fit. Each group gets a sub-driver, `driver<g>_func_7(frame, m, i)`, with the same loop over
+its own chunks. A sub-driver returns once the PC is DONE or names a chunk of another group. The
+function's method then only switches on `pc / groupSize` and calls the sub-drivers.
+
 Rules:
 
 - A chunk starts at instruction 0 or at a label whose operand stack has at most 8 values and no
@@ -138,8 +145,8 @@ Rules:
   shares one transition stub per target chunk.
 - A chunk loads every local it writes as well as those it reads, since a write may happen on one path
   only and the exit stores every written local.
-- The driver checks for interruption on every dispatch, which covers loops between chunks. Back edges
-  inside a chunk keep their usual check.
+- The driver, or the sub-driver, checks for interruption on every dispatch, which covers loops
+  between chunks. Back edges inside a chunk keep their usual check.
 
 Planning (`planTrampoline`, `planTrampolineStarts`):
 
@@ -147,35 +154,49 @@ Planning (`planTrampoline`, `planTrampolineStarts`):
 2. Seed the starts by size: a new chunk begins when the bytecode since the last start exceeds the
    budget (the limit minus an estimate of the chunk overhead).
 3. Repeat until nothing changes. Every branch target in another chunk becomes a start; if it cannot
-   be one, there is no plan. Then each chunk is costed exactly: its bytecode, plus 64 bytes, plus 10
-   bytes per local loaded or stored. The first chunk over the limit is split at the last possible
-   start that fits.
+   be one, there is no plan. Then each chunk is costed: its bytecode, plus 64 bytes, plus 10 bytes
+   per local loaded or stored, plus what a previous round measured over that. The first chunk over
+   the limit is split at the last possible start that fits.
 4. If that fails, retry with budgets 25% and 50% smaller. Give up beyond 4096 chunks.
+
+## Measuring a plan
+
+The planners estimate a chunk from the size of its instructions. They leave out what the split adds:
+the call that ends a direct chunk, and the frame loads, stores and transitions of a trampoline
+chunk. So `plan` writes every chunk into a throwaway class (`SizeRecorder`) and reads its size. If
+a chunk is over the limit, the planner runs again with that chunk's estimate raised by what it
+missed, for up to 8 rounds. When there is no direct plan any more, a trampoline one is tried.
+
+Drivers are measured the same way, for one group of chunks, then two, and so on until they all fit.
+
+The sizes are exact, except that every `ldc` is counted in its 3-byte form.
 
 ## Names
 
 Chunk k of a function is the method `chunk<k>_<name>` in the function's `FuncGroup` class, where
-`<name>` is the function's own method name, for example `chunk3_func_42`. The name still ends in
-`_<funcId>`, so `CompilerUtil.extractFuncId` returns the function's id for chunk frames too.
+`<name>` is the function's own method name, for example `chunk3_func_42`. Sub-driver g is
+`driver<g>_<name>` in the same class. The names still end in `_<funcId>`, so
+`CompilerUtil.extractFuncId` returns the function's id for chunk and sub-driver frames too.
 
 ## Costs and limitations
 
-- **Compile time:** every function over 200 instructions is emitted once more to measure it.
+- **Compile time:** every function over 200 instructions is emitted once more to measure it, and
+  a split function once more per planning round.
 - **Run time:** a trampoline transition costs a return to the driver, a `tableswitch`, a call, and
   the loads and stores of the locals the chunk touches.
 - **Stack depth:** a direct split adds one JVM frame for each chunk a call passes through, and a
-  trampoline adds one for the driver. Deep recursion overflows the JVM stack sooner.
-- **The driver is not split.** It needs about 28 bytes per chunk, so with more than about 285 chunks
-  it is over 8000 bytes and not JIT-compiled, and with more than about 2300 chunks it is over 64 KB
-  and the function falls back to the interpreter.
-- **Chunk sizes are estimates.** The trampoline estimate leaves out the transition code, so a chunk
-  with many exits, such as one holding a large `br_table`, can end up over the limit and is then not
-  JIT-compiled.
+  trampoline adds one for the driver, two with sub-drivers. Deep recursion overflows the JVM stack
+  sooner.
+- **Sub-drivers cost a call.** A jump to a chunk of another group returns to the function's method,
+  which calls the other sub-driver. With the default limit only functions over about 500 chunks
+  have sub-drivers.
+- **A chunk can stay over the limit** if planning again finds no plan, or after 8 rounds. It is then
+  not JIT-compiled.
 - **Not splittable:** functions with reference-typed parameters, results or locals; a long run of
   code with no label in it (such as the synthetic function in `MethodTooLargeTest`); and a single
   `br_table` larger than a chunk (such as CPython's `_PyUnicode_ToNumeric`).
 - **Constants** (`MethodSplitter`, not configurable): 200 instructions, 8 `br_table` targets, 8
-  spilled values, 4096 chunks, 64 and 10 bytes of estimated chunk overhead.
+  spilled values, 4096 chunks, 64 and 10 bytes of estimated chunk overhead, and 8 planning rounds.
 
 To split many more functions and exercise both strategies, lower the limit, for example with
 `-Dendive.hugeMethodLimit=1500`.

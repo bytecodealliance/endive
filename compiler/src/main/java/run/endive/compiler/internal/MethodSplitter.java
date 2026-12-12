@@ -30,6 +30,7 @@ import static run.endive.compiler.internal.ShadedRefs.CHECK_INTERRUPTION;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -39,7 +40,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.Handle;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -72,12 +73,20 @@ final class MethodSplitter {
         final int[] starts;
         // trampoline only: operand-stack types each chunk receives through the frame
         final ValType[][] entryStacks;
+        // trampoline only: chunks per driver, all of them when there are no sub-drivers
+        final int groupSize;
 
-        private Plan(int totalSize, boolean trampoline, int[] starts, ValType[][] entryStacks) {
+        private Plan(
+                int totalSize,
+                boolean trampoline,
+                int[] starts,
+                ValType[][] entryStacks,
+                int groupSize) {
             this.totalSize = totalSize;
             this.trampoline = trampoline;
             this.starts = starts;
             this.entryStacks = entryStacks;
+            this.groupSize = groupSize;
         }
 
         boolean isTrampoline() {
@@ -93,13 +102,14 @@ final class MethodSplitter {
     private static final ValType[] EMPTY_STACK = new ValType[0];
 
     private static final int MIN_INSTRUCTIONS = 200;
-    // Sizes are estimates, so stay well under the JVM's 64 KB even with a raised limit.
+    // ASM widens the jumps of a method over 32 KB after it is measured: stay well under 64 KB.
     private static final int MAX_CHUNK_SIZE = Math.min(Compiler.HUGE_METHOD_LIMIT, 48000);
     private static final int SWITCH_CUT_MIN_TARGETS = 8;
     private static final int MAX_TRAMPOLINE_CHUNKS = 4096;
     private static final int MAX_SPILL = 8;
     private static final int CHUNK_BASE_COST = 64;
     private static final int LOCAL_SYNC_COST = 10;
+    private static final int MAX_PLAN_ROUNDS = 8;
     private static final int PC_DONE = -1;
 
     private final Context ctx;
@@ -118,8 +128,12 @@ final class MethodSplitter {
     private final Map<Long, Integer> labelPositions = new HashMap<>();
     private final Set<Long> visitedTargets = new HashSet<>();
 
+    // bytecode size of the whole function after each instruction
     private int[] sizes;
     private final Map<Long, Frame<BasicValue>> labelFrames = new HashMap<>();
+    // by chunk start: how much a measured chunk exceeded its estimate
+    private final Map<Integer, Integer> directExcess = new HashMap<>();
+    private final Map<Integer, Integer> trampolineExcess = new HashMap<>();
 
     private MethodSplitter(Context ctx, List<CompilerInstruction> instructions) {
         this.ctx = ctx;
@@ -151,8 +165,11 @@ final class MethodSplitter {
         }
     }
 
-    /** Returns how to split the function compiled by {@code ctx}, or null to keep it whole. */
-    static Plan plan(Context ctx, List<CompilerInstruction> instructions) {
+    /**
+     * Returns how to split the function compiled by {@code ctx}, or null to keep it whole. {@code
+     * frameCtx} is the same function with the slot layout of trampoline chunks.
+     */
+    static Plan plan(Context ctx, Context frameCtx, List<CompilerInstruction> instructions) {
         var type = ctx.getType();
         if (instructions.size() <= MIN_INSTRUCTIONS
                 || hasTooManyParameters(type)
@@ -171,11 +188,24 @@ final class MethodSplitter {
         if (branches == null) {
             return null;
         }
-        int[] starts = splitter.canSplitDirect() ? splitter.planDirect(branches) : null;
-        if (starts != null) {
-            return new Plan(totalSize, false, starts, null);
+        boolean direct = splitter.canSplitDirect();
+        Plan plan = null;
+        for (int round = 0; round < MAX_PLAN_ROUNDS; round++) {
+            int[] starts = direct ? splitter.planDirect(branches) : null;
+            direct = starts != null;
+            Plan next =
+                    starts != null
+                            ? new Plan(totalSize, false, starts, null, 0)
+                            : splitter.planTrampoline(totalSize, branches);
+            if (next == null) {
+                break;
+            }
+            plan = next;
+            if (!splitter.addExcess(plan, measureChunks(plan, ctx, frameCtx, instructions))) {
+                break;
+            }
         }
-        return splitter.planTrampoline(totalSize, branches);
+        return plan == null || !plan.trampoline ? plan : splitter.withDriverGroups(plan);
     }
 
     /** Emits the function compiled by {@code ctx} as split by {@code plan}. */
@@ -194,23 +224,82 @@ final class MethodSplitter {
     }
 
     private MethodNode measure() {
+        String descriptor = methodTypeFor(type).toMethodDescriptorString();
         var method =
                 new MethodNode(
                         Opcodes.ASM9,
                         Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
                         "measure",
-                        methodTypeFor(type).toMethodDescriptorString(),
+                        descriptor,
                         null,
                         null);
-        var counter = new CodeSizeCounter(method);
-        var asm = new InstructionAdapter(counter);
-        sizes = new int[instructions.size()];
+        var asm = new InstructionAdapter(method);
+        int[] ends = new int[instructions.size()];
         emitLocalsDefaultInit(ctx, type, body, asm);
         for (int i = 0; i < instructions.size(); i++) {
             emitInstruction(ctx, labels, visitedTargets, instructions.get(i), asm);
-            sizes[i] = counter.size;
+            ends[i] = method.instructions.size();
+        }
+
+        // written into a class, the label after each instruction gives its exact offset
+        var writer =
+                new SizeRecorder()
+                        .visitMethod(Opcodes.ACC_STATIC, "measure", descriptor, null, null);
+        var nodes = method.instructions.toArray();
+        sizes = new int[instructions.size()];
+        int node = 0;
+        for (int i = 0; i < ends.length; i++) {
+            for (; node < ends[i]; node++) {
+                nodes[node].accept(writer);
+            }
+            sizes[i] = offset(writer);
         }
         return method;
+    }
+
+    // The exact bytecode size of each chunk of the plan.
+    private static int[] measureChunks(
+            Plan plan, Context ctx, Context frameCtx, List<CompilerInstruction> instructions) {
+        var recorder = new SizeRecorder();
+        var splitter = new MethodSplitter(plan.trampoline ? frameCtx : ctx, instructions);
+        if (plan.trampoline) {
+            splitter.emitChunks(plan, recorder);
+        } else {
+            emitFunction(
+                    recorder,
+                    splitter.funcName,
+                    methodTypeFor(splitter.type),
+                    true,
+                    asm -> splitter.emitDirect(plan.starts, recorder, asm));
+        }
+        int[] chunkSizes = new int[plan.starts.length];
+        for (int k = 0; k < chunkSizes.length; k++) {
+            // a direct split runs chunk 0 in the function's own method
+            String name = k == 0 && !plan.trampoline ? splitter.funcName : splitter.chunkName(k);
+            chunkSizes[k] = recorder.sizes.get(name);
+        }
+        return chunkSizes;
+    }
+
+    // Records how much each chunk over the limit exceeded its estimate; false if none is over.
+    private boolean addExcess(Plan plan, int[] chunkSizes) {
+        var excess = plan.trampoline ? trampolineExcess : directExcess;
+        boolean over = false;
+        for (int k = 0; k < chunkSizes.length; k++) {
+            if (chunkSizes[k] > MAX_CHUNK_SIZE) {
+                int from = plan.starts[k];
+                int to = k + 1 < plan.starts.length ? plan.starts[k + 1] : instructions.size();
+                int estimate =
+                        plan.trampoline ? trampolineChunkCost(from, to) : bytecodeSize(from, to);
+                excess.merge(from, chunkSizes[k] - estimate, Math::max);
+                over = true;
+            }
+        }
+        return over;
+    }
+
+    private int bytecodeSize(int from, int to) {
+        return sizes[to - 1] - (from == 0 ? 0 : sizes[from - 1]);
     }
 
     private boolean analyze(MethodNode method) {
@@ -316,16 +405,18 @@ final class MethodSplitter {
         List<Integer> cuts = new ArrayList<>();
         int chunkStart = 0;
         int chunkStartSize = 0;
+        int limit = directLimit(0);
         int lastCandidate = -1;
         for (int pos : candidates) {
-            if (sizes[pos] - chunkStartSize > MAX_CHUNK_SIZE) {
+            if (sizes[pos] - chunkStartSize > limit) {
                 if (lastCandidate <= chunkStart) {
                     return null;
                 }
                 cuts.add(lastCandidate);
                 chunkStart = lastCandidate;
                 chunkStartSize = sizes[lastCandidate];
-                if (sizes[pos] - chunkStartSize > MAX_CHUNK_SIZE) {
+                limit = directLimit(lastCandidate + 1);
+                if (sizes[pos] - chunkStartSize > limit) {
                     return null;
                 }
             }
@@ -335,15 +426,16 @@ final class MethodSplitter {
                 cuts.add(pos);
                 chunkStart = pos;
                 chunkStartSize = sizes[pos];
+                limit = directLimit(pos + 1);
             }
         }
         int totalSize = sizes[sizes.length - 1];
-        if (totalSize - chunkStartSize > MAX_CHUNK_SIZE) {
+        if (totalSize - chunkStartSize > limit) {
             if (lastCandidate <= chunkStart) {
                 return null;
             }
             cuts.add(lastCandidate);
-            if (totalSize - sizes[lastCandidate] > MAX_CHUNK_SIZE) {
+            if (totalSize - sizes[lastCandidate] > directLimit(lastCandidate + 1)) {
                 return null;
             }
         }
@@ -373,6 +465,11 @@ final class MethodSplitter {
             }
         }
         return starts;
+    }
+
+    // Bytecode a direct chunk starting at instruction first may take before its call to the next.
+    private int directLimit(int first) {
+        return MAX_CHUNK_SIZE - directExcess.getOrDefault(first, 0);
     }
 
     // True if a branch other than a forward one from skipSwitch jumps over the end of pos.
@@ -435,7 +532,7 @@ final class MethodSplitter {
                 for (int k = 0; k < starts.length; k++) {
                     entryStacks[k] = stacks.get(starts[k]);
                 }
-                return new Plan(totalSize, true, starts, entryStacks);
+                return new Plan(totalSize, true, starts, entryStacks, starts.length);
             }
         }
         return null;
@@ -492,7 +589,7 @@ final class MethodSplitter {
             int oversized = -1;
             for (int k = 0; k < list.size(); k++) {
                 int to = k + 1 < list.size() ? list.get(k + 1) : instructions.size();
-                if (trampolineChunkCost(list.get(k), to) > MAX_CHUNK_SIZE) {
+                if (!trampolineChunkFits(list.get(k), to)) {
                     oversized = k;
                     break;
                 }
@@ -512,7 +609,7 @@ final class MethodSplitter {
             }
             int split = inside.first();
             for (int c : inside) {
-                if (trampolineChunkCost(from, c) > MAX_CHUNK_SIZE) {
+                if (!trampolineChunkFits(from, c)) {
                     break;
                 }
                 split = c;
@@ -526,6 +623,12 @@ final class MethodSplitter {
         return starts.stream().mapToInt(Integer::intValue).toArray();
     }
 
+    private boolean trampolineChunkFits(int from, int to) {
+        return trampolineChunkCost(from, to) + trampolineExcess.getOrDefault(from, 0)
+                <= MAX_CHUNK_SIZE;
+    }
+
+    // Estimated, without the transitions: measureChunks has the exact size.
     private int trampolineChunkCost(int from, int to) {
         var slice = instructions.subList(from, to);
         boolean[] touched = localsUsed(slice, true);
@@ -534,8 +637,7 @@ final class MethodSplitter {
         for (int i = 0; i < totalLocals; i++) {
             synced += (touched[i] ? 1 : 0) + (written[i] ? 1 : 0);
         }
-        int bytecode = sizes[to - 1] - (from == 0 ? 0 : sizes[from - 1]);
-        return bytecode + CHUNK_BASE_COST + synced * LOCAL_SYNC_COST;
+        return bytecodeSize(from, to) + CHUNK_BASE_COST + synced * LOCAL_SYNC_COST;
     }
 
     // Locals the slice writes, and also those it reads if withReads.
@@ -702,14 +804,33 @@ final class MethodSplitter {
         return "chunk" + chunk + "_" + funcName;
     }
 
+    private String driverName(int group) {
+        return "driver" + group + "_" + funcName;
+    }
+
     private void emitTrampoline(
             Plan plan, ClassVisitor classWriter, Context entryCtx, InstructionAdapter asm) {
+        emitDrivers(plan, plan.groupSize, classWriter, entryCtx, asm);
+        emitChunks(plan, classWriter);
+    }
+
+    private MethodType trampolineChunkType() {
+        return methodType(jvmReturnType(type), long[].class, Memory.class, Instance.class);
+    }
+
+    // The function's own method, which sets up the frame, and the sub-drivers if any.
+    private void emitDrivers(
+            Plan plan,
+            int groupSize,
+            ClassVisitor classWriter,
+            Context entryCtx,
+            InstructionAdapter asm) {
         int chunks = plan.starts.length;
         int maxSpill = 0;
         for (ValType[] stack : plan.entryStacks) {
             maxSpill = Math.max(maxSpill, stack.length);
         }
-        var chunkType = methodType(jvmReturnType(type), long[].class, Memory.class, Instance.class);
+        var chunkType = trampolineChunkType();
 
         // slots from trySaveBaseSlot() on are free
         int frame = entryCtx.trySaveBaseSlot() + 8;
@@ -720,45 +841,35 @@ final class MethodSplitter {
             emitLocalToFrame(asm, frame, i, entryCtx.localSlotIndex(i));
         }
 
-        Label loop = new Label();
-        Label invalidPc = new Label();
-        Label[] cases = new Label[chunks];
-        for (int k = 0; k < chunks; k++) {
-            cases[k] = new Label();
+        String descriptor = chunkType.toMethodDescriptorString();
+        if (groupSize == chunks) {
+            emitDriver(
+                    entryCtx,
+                    descriptor,
+                    frame,
+                    entryCtx.memorySlot(),
+                    entryCtx.instanceSlot(),
+                    0,
+                    chunks,
+                    asm);
+            return;
         }
-        asm.mark(loop);
-        emitInvokeStatic(asm, CHECK_INTERRUPTION);
-        asm.load(frame, LONG_ARRAY_TYPE);
-        asm.iconst(pcIndex);
-        asm.aload(LONG_TYPE);
-        asm.visitInsn(Opcodes.L2I);
-        asm.tableswitch(0, chunks - 1, invalidPc, cases);
-        for (int k = 0; k < chunks; k++) {
-            asm.mark(cases[k]);
-            asm.load(frame, LONG_ARRAY_TYPE);
-            asm.load(entryCtx.memorySlot(), OBJECT_TYPE);
-            asm.load(entryCtx.instanceSlot(), OBJECT_TYPE);
-            asm.invokestatic(chunkClass, chunkName(k), chunkType.toMethodDescriptorString(), false);
-            asm.load(frame, LONG_ARRAY_TYPE);
-            asm.iconst(pcIndex);
-            asm.aload(LONG_TYPE);
-            asm.visitInsn(Opcodes.L2I);
-            asm.iconst(PC_DONE);
-            Label next = new Label();
-            asm.ificmpne(next);
-            asm.areturn(returnType);
-            asm.mark(next);
-            if (returnType.getSize() == 2) {
-                asm.pop2();
-            } else if (returnType.getSize() == 1) {
-                asm.pop();
-            }
-            asm.goTo(loop);
+        emitGroupDriver(entryCtx, descriptor, frame, chunks, groupSize, asm);
+        for (int first = 0; first < chunks; first += groupSize) {
+            int start = first;
+            int end = Math.min(first + groupSize, chunks);
+            emitFunction(
+                    classWriter,
+                    driverName(start / groupSize),
+                    chunkType,
+                    true,
+                    driverAsm -> emitDriver(entryCtx, descriptor, 0, 1, 2, start, end, driverAsm));
         }
-        asm.mark(invalidPc);
-        emitDefaultReturn(entryCtx, asm);
+    }
 
-        for (int k = 0; k < chunks; k++) {
+    private void emitChunks(Plan plan, ClassVisitor classWriter) {
+        var chunkType = trampolineChunkType();
+        for (int k = 0; k < plan.starts.length; k++) {
             int chunk = k;
             emitFunction(
                     classWriter,
@@ -766,6 +877,161 @@ final class MethodSplitter {
                     chunkType,
                     true,
                     chunkAsm -> emitTrampolineChunk(plan, chunk, chunkAsm));
+        }
+    }
+
+    // The plan with the fewest sub-drivers, none if the function's own method can hold the
+    // driver, that keeps every driver method within the limit.
+    private Plan withDriverGroups(Plan plan) {
+        int chunks = plan.starts.length;
+        int best = chunks;
+        int bestSize = Integer.MAX_VALUE;
+        int previous = -1;
+        for (int groups = 1; groups <= chunks; groups++) {
+            int groupSize = (chunks + groups - 1) / groups;
+            if (groupSize == previous) {
+                continue;
+            }
+            previous = groupSize;
+            var recorder = new SizeRecorder();
+            emitFunction(
+                    recorder,
+                    funcName,
+                    methodTypeFor(type),
+                    true,
+                    asm -> emitDrivers(plan, groupSize, recorder, ctx, asm));
+            int largest = Collections.max(recorder.sizes.values());
+            if (largest < bestSize) {
+                best = groupSize;
+                bestSize = largest;
+            }
+            // more groups only make the function's own method larger
+            if (largest <= MAX_CHUNK_SIZE
+                    || (groups > 1 && recorder.sizes.get(funcName) > MAX_CHUNK_SIZE)) {
+                break;
+            }
+        }
+        return new Plan(plan.totalSize, true, plan.starts, plan.entryStacks, best);
+    }
+
+    // Runs chunks [first, end) until the PC is DONE, returning the result, or leaves the range,
+    // returning a default value.
+    private void emitDriver(
+            Context entryCtx,
+            String descriptor,
+            int frame,
+            int memory,
+            int instance,
+            int first,
+            int end,
+            InstructionAdapter asm) {
+        Label loop = new Label();
+        Label outside = new Label();
+        Label afterChunk = new Label();
+        Label[] cases = new Label[end - first];
+        for (int i = 0; i < cases.length; i++) {
+            cases[i] = new Label();
+        }
+        asm.mark(loop);
+        emitInvokeStatic(asm, CHECK_INTERRUPTION);
+        emitLoadPc(frame, asm);
+        asm.tableswitch(first, end - 1, outside, cases);
+        for (int k = first; k < end; k++) {
+            asm.mark(cases[k - first]);
+            emitDriverCall(chunkName(k), descriptor, frame, memory, instance, asm);
+            if (k + 1 < end) {
+                asm.goTo(afterChunk);
+            }
+        }
+        asm.mark(afterChunk);
+        emitReturnIfDone(frame, asm);
+        asm.goTo(loop);
+        asm.mark(outside);
+        emitDefaultReturn(entryCtx, asm);
+    }
+
+    // Calls the sub-driver of the PC's group until the PC is DONE.
+    private void emitGroupDriver(
+            Context entryCtx,
+            String descriptor,
+            int frame,
+            int chunks,
+            int groupSize,
+            InstructionAdapter asm) {
+        int groups = (chunks + groupSize - 1) / groupSize;
+        Label loop = new Label();
+        Label invalidPc = new Label();
+        Label popInvalidPc = new Label();
+        Label afterGroup = new Label();
+        Label[] cases = new Label[groups];
+        for (int g = 0; g < groups; g++) {
+            cases[g] = new Label();
+        }
+        asm.mark(loop);
+        emitLoadPc(frame, asm);
+        // no sub-driver runs a PC outside the chunks, so it would loop forever
+        asm.dup();
+        asm.iflt(popInvalidPc);
+        asm.dup();
+        asm.iconst(chunks);
+        asm.ificmpge(popInvalidPc);
+        asm.iconst(groupSize);
+        asm.div(INT_TYPE);
+        asm.tableswitch(0, groups - 1, invalidPc, cases);
+        for (int g = 0; g < groups; g++) {
+            asm.mark(cases[g]);
+            emitDriverCall(
+                    driverName(g),
+                    descriptor,
+                    frame,
+                    entryCtx.memorySlot(),
+                    entryCtx.instanceSlot(),
+                    asm);
+            if (g + 1 < groups) {
+                asm.goTo(afterGroup);
+            }
+        }
+        asm.mark(afterGroup);
+        emitReturnIfDone(frame, asm);
+        asm.goTo(loop);
+        asm.mark(popInvalidPc);
+        asm.pop();
+        asm.mark(invalidPc);
+        emitDefaultReturn(entryCtx, asm);
+    }
+
+    private void emitDriverCall(
+            String method,
+            String descriptor,
+            int frame,
+            int memory,
+            int instance,
+            InstructionAdapter asm) {
+        asm.load(frame, LONG_ARRAY_TYPE);
+        asm.load(memory, OBJECT_TYPE);
+        asm.load(instance, OBJECT_TYPE);
+        asm.invokestatic(chunkClass, method, descriptor, false);
+    }
+
+    private void emitLoadPc(int frame, InstructionAdapter asm) {
+        asm.load(frame, LONG_ARRAY_TYPE);
+        asm.iconst(pcIndex);
+        asm.aload(LONG_TYPE);
+        asm.visitInsn(Opcodes.L2I);
+    }
+
+    // Returns the result on the stack if the PC is DONE, else drops it.
+    private void emitReturnIfDone(int frame, InstructionAdapter asm) {
+        Label next = new Label();
+        emitLoadPc(frame, asm);
+        asm.iconst(PC_DONE);
+        asm.ificmpne(next);
+        asm.areturn(returnType);
+        asm.mark(next);
+        if (returnType.getSize() == 2) {
+            asm.pop2();
+        } else if (returnType.getSize() == 1) {
+            asm.pop();
         }
     }
 
@@ -907,92 +1173,39 @@ final class MethodSplitter {
         asm.goTo(exit);
     }
 
-    // Estimated bytecode size, usually a little high.
-    private static final class CodeSizeCounter extends MethodVisitor {
-        int size;
+    // Writes methods into a throwaway class and records the exact bytecode size of each.
+    private static final class SizeRecorder extends ClassVisitor {
+        final Map<String, Integer> sizes = new HashMap<>();
 
-        CodeSizeCounter(MethodVisitor delegate) {
-            super(Opcodes.ASM9, delegate);
+        SizeRecorder() {
+            super(Opcodes.ASM9, new ClassWriter(0));
+            var writer = (ClassWriter) cv;
+            writer.visit(
+                    Opcodes.V11, Opcodes.ACC_PUBLIC, "Measure", null, "java/lang/Object", null);
+            // as in a large class, every ldc takes its 3-byte form
+            for (int i = 0; i < 256; i++) {
+                writer.newUTF8("pad" + i);
+            }
         }
 
         @Override
-        public void visitInsn(int opcode) {
-            size += 1;
-            super.visitInsn(opcode);
+        public MethodVisitor visitMethod(
+                int access, String name, String descriptor, String signature, String[] exceptions) {
+            var method = super.visitMethod(access, name, descriptor, signature, exceptions);
+            return new MethodVisitor(Opcodes.ASM9, method) {
+                @Override
+                public void visitMaxs(int maxStack, int maxLocals) {
+                    sizes.put(name, offset(method));
+                    super.visitMaxs(maxStack, maxLocals);
+                }
+            };
         }
+    }
 
-        @Override
-        public void visitIntInsn(int opcode, int operand) {
-            size += (opcode == Opcodes.SIPUSH) ? 3 : 2;
-            super.visitIntInsn(opcode, operand);
-        }
-
-        @Override
-        public void visitVarInsn(int opcode, int var) {
-            size += (var > 255) ? 4 : 2;
-            super.visitVarInsn(opcode, var);
-        }
-
-        @Override
-        public void visitTypeInsn(int opcode, String type) {
-            size += 3;
-            super.visitTypeInsn(opcode, type);
-        }
-
-        @Override
-        public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
-            size += 3;
-            super.visitFieldInsn(opcode, owner, name, descriptor);
-        }
-
-        @Override
-        public void visitMethodInsn(
-                int opcode, String owner, String name, String descriptor, boolean isInterface) {
-            size += isInterface ? 5 : 3;
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-        }
-
-        @Override
-        public void visitInvokeDynamicInsn(
-                String name, String descriptor, Handle bootstrapMethod, Object... args) {
-            size += 5;
-            super.visitInvokeDynamicInsn(name, descriptor, bootstrapMethod, args);
-        }
-
-        @Override
-        public void visitJumpInsn(int opcode, Label label) {
-            size += 3;
-            super.visitJumpInsn(opcode, label);
-        }
-
-        @Override
-        public void visitLdcInsn(Object value) {
-            size += (value instanceof Long || value instanceof Double) ? 3 : 2;
-            super.visitLdcInsn(value);
-        }
-
-        @Override
-        public void visitIincInsn(int var, int increment) {
-            size += (var > 255 || increment > 127 || increment < -128) ? 6 : 3;
-            super.visitIincInsn(var, increment);
-        }
-
-        @Override
-        public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
-            size += 16 + labels.length * 4;
-            super.visitTableSwitchInsn(min, max, dflt, labels);
-        }
-
-        @Override
-        public void visitLookupSwitchInsn(Label dflt, int[] keys, Label[] labels) {
-            size += 12 + labels.length * 8;
-            super.visitLookupSwitchInsn(dflt, keys, labels);
-        }
-
-        @Override
-        public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
-            size += 4;
-            super.visitMultiANewArrayInsn(descriptor, numDimensions);
-        }
+    // The bytecode size so far of a method written by a ClassWriter.
+    private static int offset(MethodVisitor method) {
+        Label label = new Label();
+        method.visitLabel(label);
+        return label.getOffset();
     }
 }

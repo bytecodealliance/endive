@@ -69,7 +69,7 @@
     <jffi.version>1.4.7</jffi.version>
     <jackson-databind.version>2.23.0</jackson-databind.version>
     <javaparser.version>3.28.2</javaparser.version>
-    <zip4j.version>2.11.6</zip4j.version>
+    <zip4j.version>2.12.0</zip4j.version>
     <jmh.version>1.37</jmh.version>
     <junit.version>5.14.5</junit.version>
     <maven-plugin-annotations.version>3.16.0</maven-plugin-annotations.version>

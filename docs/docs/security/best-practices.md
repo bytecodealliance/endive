@@ -53,6 +53,7 @@ var options = WasiOptions.builder()
 **Provide only access to what is needed by the Wasm module, especially if it is untrusted:**
 - Pass a virtual file system, and copy needed data to it in advance 
 - Map directories the guest only reads with `withReadOnlyDirectory`, on host trees that no writable mapping also reaches
+- Map a directory with `withTrustedDirectory` only if its file system holds nothing the guest must not reach
 - Pass only the needed environment variables and not all host environment variables
 - Inherit the host stdin, stdout and stderr only if needed; alternatively provide a custom `InputStream` and `OutputStream`
 

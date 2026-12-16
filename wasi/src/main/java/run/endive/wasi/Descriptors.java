@@ -80,6 +80,9 @@ final class Descriptors {
 
         /** Whether the guest is kept from changing anything under this directory. */
         boolean readOnly();
+
+        /** Whether the file system, not Endive, confines the guest under this directory. */
+        boolean trusted();
     }
 
     static final class InStream implements Descriptor, DataReader {
@@ -138,12 +141,15 @@ final class Descriptors {
         private final Path root;
         private final List<String> names;
         private final boolean readOnly;
+        private final boolean trusted;
 
-        public PreopenedDirectory(byte[] name, Path root, List<String> names, boolean readOnly) {
+        public PreopenedDirectory(
+                byte[] name, Path root, List<String> names, boolean readOnly, boolean trusted) {
             this.name = requireNonNull(name);
             this.root = requireNonNull(root);
             this.names = List.copyOf(names);
             this.readOnly = readOnly;
+            this.trusted = trusted;
         }
 
         public byte[] name() {
@@ -164,17 +170,24 @@ final class Descriptors {
         public boolean readOnly() {
             return readOnly;
         }
+
+        @Override
+        public boolean trusted() {
+            return trusted;
+        }
     }
 
     static final class OpenDirectory implements Descriptor, Directory {
         private final Path root;
         private final List<String> names;
         private final boolean readOnly;
+        private final boolean trusted;
 
-        public OpenDirectory(Path root, List<String> names, boolean readOnly) {
+        public OpenDirectory(Path root, List<String> names, boolean readOnly, boolean trusted) {
             this.root = requireNonNull(root);
             this.names = List.copyOf(names);
             this.readOnly = readOnly;
+            this.trusted = trusted;
         }
 
         @Override
@@ -191,6 +204,11 @@ final class Descriptors {
         public boolean readOnly() {
             return readOnly;
         }
+
+        @Override
+        public boolean trusted() {
+            return trusted;
+        }
     }
 
     static final class OpenFile implements Descriptor, Closeable, DataReader, DataWriter {
@@ -201,6 +219,7 @@ final class Descriptors {
         private int fdFlags;
         private final long rights;
         private final boolean readOnly;
+        private final boolean trusted;
 
         public OpenFile(
                 Path root,
@@ -209,7 +228,8 @@ final class Descriptors {
                 boolean channelAppends,
                 int fdFlags,
                 long rights,
-                boolean readOnly) {
+                boolean readOnly,
+                boolean trusted) {
             this.root = requireNonNull(root);
             this.names = List.copyOf(names);
             this.channel = requireNonNull(channel);
@@ -217,6 +237,7 @@ final class Descriptors {
             this.fdFlags = fdFlags;
             this.rights = rights;
             this.readOnly = readOnly;
+            this.trusted = trusted;
         }
 
         public Path root() {
@@ -251,6 +272,11 @@ final class Descriptors {
         /** Whether the file was opened under a read-only directory. */
         public boolean readOnly() {
             return readOnly;
+        }
+
+        /** Whether the file was opened under a trusted directory. */
+        public boolean trusted() {
+            return trusted;
         }
 
         @Override

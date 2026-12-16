@@ -35,6 +35,7 @@ public class WasiPathResolutionTest {
     private static final int SUCCESS = WasiErrno.ESUCCESS.value();
     private static final int EBUSY = WasiErrno.EBUSY.value();
     private static final int EINVAL = WasiErrno.EINVAL.value();
+    private static final int ENOTDIR = WasiErrno.ENOTDIR.value();
     private static final int FOLLOW = WasiLookupFlags.SYMLINK_FOLLOW;
     private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
 
@@ -190,6 +191,89 @@ public class WasiPathResolutionTest {
                         assertEquals(SUCCESS, open(wasi, 3, FOLLOW, "configured"));
                         assertEquals(EPERM, open(wasi, 3, 0, "out/secret.txt"));
                     }
+                });
+    }
+
+    @Test
+    public void deepSymlinksCannotLeadOutside(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    Path deep = createDirectories(sandbox.resolve("a/b/c/d"));
+                    writeString(deep.resolve("f.txt"), "inside");
+                    Path c = deep.getParent();
+                    createSymbolicLink(c.resolve("up"), c.getFileSystem().getPath("../../../.."));
+                    createSymbolicLink(c.resolve("abs"), outside.toAbsolutePath());
+                    createSymbolicLink(c.resolve("back"), c.getFileSystem().getPath("../c"));
+                    createSymbolicLink(
+                            c.resolve("gone"),
+                            c.getFileSystem().getPath("../../../../outside/created"));
+                    createSymbolicLink(
+                            sandbox.resolve("gone"),
+                            sandbox.getFileSystem().getPath("../outside/created"));
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(sandbox)) {
+                        for (int follow : new int[] {0, FOLLOW}) {
+                            assertEquals(
+                                    EPERM, open(wasi, 3, follow, "a/b/c/up/outside/secret.txt"));
+                            assertEquals(EPERM, open(wasi, 3, follow, "a/b/c/abs/secret.txt"));
+                            assertEquals(SUCCESS, open(wasi, 3, follow, "a/b/c/back/d/f.txt"));
+                            assertEquals(ENOTDIR, open(wasi, 3, follow, "a/b/c/d/f.txt/x/y"));
+                        }
+                        for (String gone : new String[] {"gone", "a/b/c/gone"}) {
+                            assertEquals(
+                                    EPERM,
+                                    wasi.pathOpen(
+                                            memory,
+                                            3,
+                                            FOLLOW,
+                                            gone,
+                                            WasiOpenFlags.CREAT,
+                                            WasiRights.FD_WRITE,
+                                            0,
+                                            0,
+                                            0),
+                                    gone);
+                        }
+                        int created =
+                                openFd(
+                                        wasi,
+                                        3,
+                                        "a/b/c/d/new.txt",
+                                        WasiOpenFlags.CREAT,
+                                        WasiRights.FD_WRITE);
+                        write(wasi, created, "new");
+                    }
+
+                    assertEquals("new", readString(deep.resolve("new.txt")));
+                    assertUnchanged(outside, secretTime);
+                });
+    }
+
+    @Test
+    public void deepDescriptorsDoNotFollowReplacedNames(@TempDir Path tempDir) throws IOException {
+        onBothFileSystems(
+                tempDir,
+                (sandbox, outside) -> {
+                    Path c = createDirectories(sandbox.resolve("a/b/c"));
+                    createDirectory(c.resolve("d"));
+                    writeString(c.resolve("d/secret.txt"), "inside");
+                    FileTime secretTime = getLastModifiedTime(outside.resolve("secret.txt"));
+
+                    try (var wasi = wasi(sandbox)) {
+                        // the names now lead to the outside directory and its secret
+                        int dirFd = openFd(wasi, "a/b/c/d", WasiOpenFlags.DIRECTORY);
+                        int fileFd = openFd(wasi, "a/b/c/d/secret.txt", 0);
+                        assertEquals(SUCCESS, wasi.pathRename(3, "a/b/c/d", 3, "a/b/c/moved"));
+                        createSymbolicLink(
+                                c.resolve("d"), c.getFileSystem().getPath("../../../../outside"));
+
+                        assertNotFound(wasi, dirFd, true);
+                        wasi.fdFilestatSetTimes(fileFd, 0, 0, WasiFstFlags.MTIM);
+                    }
+
+                    assertUnchanged(outside, secretTime);
                 });
     }
 

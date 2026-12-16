@@ -86,6 +86,7 @@ public final class WasiPreview1 implements Closeable {
     private final List<byte[]> arguments;
     private final List<Entry<byte[], byte[]>> environment;
     private final Descriptors descriptors = new Descriptors();
+    private final Map<Path, Path> realRoots = new HashMap<>();
     private final boolean throwOnExit0;
 
     private WasiPreview1(Logger logger, WasiOptions opts) {
@@ -113,6 +114,15 @@ public final class WasiPreview1 implements Closeable {
 
         for (var directory : preopens(opts)) {
             descriptors.allocate(directory);
+            realRoots.computeIfAbsent(directory.root(), WasiPreview1::realPathOrNull);
+        }
+    }
+
+    private static Path realPathOrNull(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -2083,6 +2093,14 @@ public final class WasiPreview1 implements Closeable {
         if (guestPath == null) {
             return new ResolvedPath(wasiResult(WasiErrno.EPERM));
         }
+        List<String> plain = plainNames(directory.names(), guestPath);
+        // the walk makes no call for a single name it does not follow
+        if (plain != null && (plain.size() > 1 || (followFinal && !plain.isEmpty()))) {
+            var real = resolveReal(directory.root(), plain);
+            if (real != null) {
+                return real;
+            }
+        }
 
         var start = walkDirectories(directory.root(), directory.names());
         if (start.isError()) {
@@ -2150,6 +2168,52 @@ public final class WasiPreview1 implements Closeable {
         return new ResolvedPath(current, names);
     }
 
+    // the start names followed by the guest names, or null if these have "." or ".."
+    private static List<String> plainNames(List<String> start, Path guestPath) {
+        List<String> names = new ArrayList<>(start);
+        for (String name : names(guestPath)) {
+            if (name.equals(".") || name.equals("..")) {
+                return null;
+            }
+            names.add(name);
+        }
+        return names;
+    }
+
+    /** Resolves names that cross no symbolic link without a walk, or returns null to walk them. */
+    private ResolvedPath resolveReal(Path root, List<String> names) {
+        Path path = pathOf(root, names);
+        try {
+            try {
+                return crossesNoLink(root, names) ? new ResolvedPath(path, names) : null;
+            } catch (NoSuchFileException e) {
+                // a missing last name, as for a file about to be created
+            }
+            List<String> parent = names.subList(0, names.size() - 1);
+            // not even a dangling link, which creating a file would follow
+            if ((parent.isEmpty() || crossesNoLink(root, parent)) && lstat(path) == null) {
+                return new ResolvedPath(path, names);
+            }
+        } catch (IOException e) {
+            // the walk reports it
+        }
+        return null;
+    }
+
+    // a real path never ends in a link, so one with the same names crossed none
+    private boolean crossesNoLink(Path root, List<String> names) throws IOException {
+        Path real = realRoots.get(root);
+        return real != null && pathOf(root, names).toRealPath().equals(pathOf(real, names));
+    }
+
+    private boolean isReal(Path root, List<String> names) {
+        try {
+            return crossesNoLink(root, names);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     /**
      * The names that lead from a directory to an absolute link target, or null if the target is
      * not below it. The directory is compared both as it was configured and as its real path:
@@ -2192,6 +2256,9 @@ public final class WasiPreview1 implements Closeable {
         if (descriptor instanceof OpenFile) {
             var file = (OpenFile) descriptor;
             List<String> names = file.names();
+            if (names.size() > 1 && isReal(file.root(), names)) {
+                return new ResolvedPath(pathOf(file.root(), names), names);
+            }
             var parent = walkDirectories(file.root(), names.subList(0, names.size() - 1));
             if (parent.isError()) {
                 return parent;
@@ -2200,7 +2267,11 @@ public final class WasiPreview1 implements Closeable {
         }
         if (descriptor instanceof Directory) {
             var directory = (Directory) descriptor;
-            return walkDirectories(directory.root(), directory.names());
+            List<String> names = directory.names();
+            if (!names.isEmpty() && isReal(directory.root(), names)) {
+                return new ResolvedPath(pathOf(directory.root(), names), names);
+            }
+            return walkDirectories(directory.root(), names);
         }
         throw unhandledDescriptor(descriptor);
     }
@@ -2231,6 +2302,14 @@ public final class WasiPreview1 implements Closeable {
             return null;
         }
         return parsed.getRoot() == null ? parsed : null;
+    }
+
+    private static Path pathOf(Path root, List<String> names) {
+        Path path = root;
+        for (String name : names) {
+            path = path.resolve(name);
+        }
+        return path;
     }
 
     private static BasicFileAttributes lstat(Path path) throws IOException {

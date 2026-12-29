@@ -231,6 +231,12 @@ final class run/endive/$gen/CompiledMachineFuncGroup_0 {
     INVOKESTATIC run/endive/$gen/CompiledMachineFuncGroup_0.func_0 (IIILrun/endive/runtime/Memory;Lrun/endive/runtime/Instance;)I
     I2L
     LSTORE 4
+    ALOAD 0
+    INVOKESTATIC run/endive/$gen/CompiledMachineShaded.isTailCallPending (Lrun/endive/runtime/Instance;)Z
+    IFEQ L0
+    ACONST_NULL
+    ARETURN
+   L0
     ICONST_1
     NEWARRAY T_LONG
     DUP

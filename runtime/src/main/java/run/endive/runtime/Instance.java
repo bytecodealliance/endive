@@ -72,18 +72,13 @@ public class Instance implements AutoCloseable {
     private final ExecutionListener listener;
     private final Exports fluentExports;
 
-    private TailCallPending tailCallPending;
+    private final TailCallPending tailCall = new TailCallPending();
 
     static final class TailCallPending {
-        final int funcId;
-        final long[] args;
-        final Object[] refArgs;
-
-        TailCallPending(int funcId, long[] args, Object[] refArgs) {
-            this.funcId = funcId;
-            this.args = args;
-            this.refArgs = refArgs;
-        }
+        boolean pending;
+        int funcId = -1;
+        long[] args;
+        Object[] refArgs;
     }
 
     Instance(
@@ -584,19 +579,19 @@ public class Instance implements AutoCloseable {
     }
 
     public boolean isTailCallPending() {
-        return tailCallPending != null;
+        return tailCall.pending;
     }
 
     public int tailCallFuncId() {
-        return tailCallPending.funcId;
+        return tailCall.funcId;
     }
 
     public long[] tailCallArgs() {
-        return tailCallPending.args;
+        return tailCall.args;
     }
 
     public Object[] tailCallRefArgs() {
-        return tailCallPending.refArgs;
+        return tailCall.refArgs;
     }
 
     public void setTailCall(int funcId, long[] args) {
@@ -608,11 +603,17 @@ public class Instance implements AutoCloseable {
         if (Thread.currentThread().isInterrupted()) {
             throw new WasmInterruptedException("Thread interrupted");
         }
-        this.tailCallPending = new TailCallPending(funcId, args, refArgs);
+        tailCall.funcId = funcId;
+        tailCall.args = args;
+        tailCall.refArgs = refArgs;
+        tailCall.pending = true;
     }
 
     public void clearTailCall() {
-        this.tailCallPending = null;
+        tailCall.pending = false;
+        tailCall.funcId = -1;
+        tailCall.args = null;
+        tailCall.refArgs = null;
     }
 
     void onExecution(Instruction instruction, MStack stack) {

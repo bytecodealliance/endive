@@ -72,18 +72,14 @@ public class Instance implements AutoCloseable {
     private final ExecutionListener listener;
     private final Exports fluentExports;
 
-    private TailCallPending tailCallPending;
+    private final TailCallPending tailCall = new TailCallPending();
 
     static final class TailCallPending {
-        final int funcId;
-        final long[] args;
-        final Object[] refArgs;
-
-        TailCallPending(int funcId, long[] args, Object[] refArgs) {
-            this.funcId = funcId;
-            this.args = args;
-            this.refArgs = refArgs;
-        }
+        long[][] buffers;
+        boolean pending;
+        int funcId = -1;
+        long[] args;
+        Object[] refArgs;
     }
 
     Instance(
@@ -583,20 +579,37 @@ public class Instance implements AutoCloseable {
         machine.close();
     }
 
+    // Numeric bridges unpack all arguments before guest code can make another call.
+    // Keep exact sizes for the machine ABI and bound retained space per instance.
+    public long[] tailCallBuffer(int size) {
+        if (size > 8) {
+            return new long[size];
+        }
+        if (tailCall.buffers == null) {
+            tailCall.buffers = new long[9][];
+        }
+        long[] buffer = tailCall.buffers[size];
+        if (buffer == null) {
+            buffer = new long[size];
+            tailCall.buffers[size] = buffer;
+        }
+        return buffer;
+    }
+
     public boolean isTailCallPending() {
-        return tailCallPending != null;
+        return tailCall.pending;
     }
 
     public int tailCallFuncId() {
-        return tailCallPending.funcId;
+        return tailCall.funcId;
     }
 
     public long[] tailCallArgs() {
-        return tailCallPending.args;
+        return tailCall.args;
     }
 
     public Object[] tailCallRefArgs() {
-        return tailCallPending.refArgs;
+        return tailCall.refArgs;
     }
 
     public void setTailCall(int funcId, long[] args) {
@@ -608,11 +621,25 @@ public class Instance implements AutoCloseable {
         if (Thread.currentThread().isInterrupted()) {
             throw new WasmInterruptedException("Thread interrupted");
         }
-        this.tailCallPending = new TailCallPending(funcId, args, refArgs);
+        tailCall.funcId = funcId;
+        // A host import can retain arguments or reenter this instance.
+        if (funcId < imports.functionCount()
+                && tailCall.buffers != null
+                && args != null
+                && args.length < tailCall.buffers.length
+                && args == tailCall.buffers[args.length]) {
+            args = args.clone();
+        }
+        tailCall.args = args;
+        tailCall.refArgs = refArgs;
+        tailCall.pending = true;
     }
 
     public void clearTailCall() {
-        this.tailCallPending = null;
+        tailCall.pending = false;
+        tailCall.funcId = -1;
+        tailCall.args = null;
+        tailCall.refArgs = null;
     }
 
     void onExecution(Instruction instruction, MStack stack) {

@@ -342,10 +342,14 @@ final class CompilerUtil {
 
     // leaves a long[] of the values in the locals from firstSlot on; object refs become 0
     public static void emitBoxValues(InstructionAdapter asm, List<ValType> types, int firstSlot) {
-        int slot = firstSlot;
-        int index = 0;
         asm.iconst(abiEntries(types));
         asm.newarray(LONG_TYPE);
+        emitFillValues(asm, types, firstSlot);
+    }
+
+    static void emitFillValues(InstructionAdapter asm, List<ValType> types, int firstSlot) {
+        int slot = firstSlot;
+        int index = 0;
         for (ValType valType : types) {
             emitStoreAbiValue(asm, valType, slot, index);
             slot += slotCount(valType);

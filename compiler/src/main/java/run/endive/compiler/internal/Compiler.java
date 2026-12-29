@@ -1532,6 +1532,17 @@ public final class Compiler {
         } else if (returnType != long[].class && returnType != Object[].class) {
             emitJvmToLong(asm, type.returns().get(0));
             asm.store(4, LONG_TYPE);
+            if (tailCallFunctions[funcId]) {
+                // The trampoline discards the dummy scalar returned by a tail call.
+                // Avoid allocating a one-element result array for every hop.
+                Label boxResult = new Label();
+                asm.load(0, OBJECT_TYPE);
+                emitInvokeStatic(asm, ShadedRefs.IS_TAIL_CALL_PENDING);
+                asm.ifeq(boxResult);
+                asm.aconst(null);
+                asm.areturn(OBJECT_TYPE);
+                asm.mark(boxResult);
+            }
             asm.iconst(1);
             asm.newarray(LONG_TYPE);
             asm.dup();

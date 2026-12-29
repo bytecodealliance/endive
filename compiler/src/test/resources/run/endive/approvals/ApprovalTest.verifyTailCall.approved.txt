@@ -187,8 +187,9 @@ final class run/endive/$gen/CompiledMachineFuncGroup_0 {
     ISTORE 7
     ISTORE 6
     ISTORE 5
+    ALOAD 4
     ICONST_3
-    NEWARRAY T_LONG
+    INVOKEVIRTUAL run/endive/runtime/Instance.tailCallBuffer (I)[J
     DUP
     ICONST_0
     ILOAD 5

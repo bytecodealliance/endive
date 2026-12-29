@@ -16,6 +16,7 @@ public final class ShadedRefs {
     static final Method CALL_INDIRECT_CROSS_MODULE;
     static final Method CALL_INDIRECT_ON_INTERPRETER;
     static final Method CALL_INDIRECT_ON_INTERPRETER_WITH_REFS;
+    static final Method INSTANCE_TAIL_CALL_BUFFER;
     static final Method INSTANCE_MEMORY;
     static final Method INSTANCE_MEMORY_IDX;
     static final Method CALL_HOST_FUNCTION;
@@ -232,6 +233,7 @@ public final class ShadedRefs {
                             Object[].class,
                             int.class,
                             Instance.class);
+            INSTANCE_TAIL_CALL_BUFFER = Instance.class.getMethod("tailCallBuffer", int.class);
             INSTANCE_MEMORY = Instance.class.getMethod("memory");
             INSTANCE_MEMORY_IDX = Instance.class.getMethod("memory", int.class);
             CALL_HOST_FUNCTION =

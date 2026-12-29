@@ -1236,6 +1236,19 @@ final class Emitters {
         emitInvokeStatic(asm, method);
     }
 
+    private static void emitTailArguments(
+            Context ctx, InstructionAdapter asm, FunctionType type, int firstSlot) {
+        if (type.hasObjectRefParams()) {
+            emitBoxArguments(ctx, asm, type, firstSlot);
+            return;
+        }
+        emitStoreValuesOnStack(ctx, asm, type.params(), firstSlot);
+        asm.load(ctx.instanceSlot(), OBJECT_TYPE);
+        asm.iconst(abiEntries(type.params()));
+        emitInvokeVirtual(asm, ShadedRefs.INSTANCE_TAIL_CALL_BUFFER);
+        CompilerUtil.emitFillValues(asm, type.params(), firstSlot);
+    }
+
     // Callee side: boxes params, signals tail call, returns a dummy value.
     // Equivalent to: Shaded.setTailCall(funcId, box(params...), instance); return default;
     public static void RETURN_CALL(Context ctx, CompilerInstruction ins, InstructionAdapter asm) {
@@ -1254,7 +1267,7 @@ final class Emitters {
 
         int funcTableIdx = ctx.tempSlot();
         asm.store(funcTableIdx, INT_TYPE);
-        emitBoxArguments(ctx, asm, calleeType, funcTableIdx + 1);
+        emitTailArguments(ctx, asm, calleeType, funcTableIdx + 1);
         asm.load(funcTableIdx, INT_TYPE);
         asm.iconst(typeId);
         asm.iconst(tableIdx);
@@ -1296,7 +1309,7 @@ final class Emitters {
             int firstSlot,
             Runnable pushFuncId) {
         boolean withRefs = calleeType.hasObjectRefParams();
-        emitBoxArguments(ctx, asm, calleeType, firstSlot);
+        emitTailArguments(ctx, asm, calleeType, firstSlot);
         if (withRefs) {
             asm.store(firstSlot, OBJECT_TYPE); // Object[]
         }

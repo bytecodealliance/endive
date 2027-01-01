@@ -519,6 +519,20 @@ public class WasiPreview1Test {
         assertResizeWithoutWriteRight(tempDir.resolve("test"));
     }
 
+    @Test
+    public void fdAllocateOverflowReturnsEfbig(@TempDir Path dir) throws IOException {
+        writeString(dir.resolve("file"), "hello");
+        try (var wasi = wasiWithDirectory(dir.toString(), dir)) {
+            var memory = new ByteBufferMemory(new MemoryLimits(1));
+            long rights = WasiRights.FD_READ | WasiRights.FD_WRITE | WasiRights.FD_ALLOCATE;
+            int fd = openFile(wasi, memory, "file", 0, rights, 0);
+            int eFbig = WasiErrno.EFBIG.value();
+            assertEquals(eFbig, wasi.fdAllocate(fd, Long.MAX_VALUE - 1, Long.MAX_VALUE));
+            assertEquals(eFbig, wasi.fdAllocate(fd, Long.MAX_VALUE, 1));
+        }
+        assertEquals(5, java.nio.file.Files.size(dir.resolve("file")));
+    }
+
     private static void assertResizeWithoutWriteRight(Path root) throws IOException {
         createDirectory(root);
         writeString(root.resolve("file"), "hello");

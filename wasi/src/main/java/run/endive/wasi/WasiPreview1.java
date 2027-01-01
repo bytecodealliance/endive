@@ -437,6 +437,10 @@ public final class WasiPreview1 implements Closeable {
             return wasiResult(WasiErrno.EPERM);
         }
 
+        if (len > Long.MAX_VALUE - offset) {
+            return wasiResult(WasiErrno.EFBIG);
+        }
+
         var channel = ((OpenFile) descriptor).channel();
         try {
             long size = offset + len;
